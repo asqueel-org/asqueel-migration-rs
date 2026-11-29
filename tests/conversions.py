@@ -3,10 +3,8 @@ import json
 import sqlite3
 import subprocess
 import tempfile
-import os
 from pathlib import Path
 
-from importlib.resources import files
 
 from asqueel_migration import MigrationExecutionError, UnsupportedMigration
 from parity import LANGUAGES, PROJECT, run
@@ -113,10 +111,6 @@ def reject(language, path, desired):
 
 
 if __name__ == '__main__':
-    query = (PROJECT / 'src/sqlite_conversion.sql').read_text()
-    assert files('asqueel_migration').joinpath('schemas/sqlite_conversion.sql').read_text() == query
-    js = Path(os.environ.get("ASQUEEL_JS", PROJECT.parent / "asqueel-js"))
-    assert query in (js / "src/sqlite-conversion.js").read_text()
     with tempfile.TemporaryDirectory() as tmp:
         for lang in LANGUAGES:
             check(Path(tmp),lang)

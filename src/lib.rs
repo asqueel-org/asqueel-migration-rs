@@ -1,14 +1,26 @@
 //! Additive migrations for the main SQLite schema, driven by structure-1.0.
 mod command_builder;
-mod conversion;
 mod model;
 pub mod pg;
 mod pg_writer;
+mod sqlite_conversion;
 
 pub use model::Structure;
 use model::{list, quote, Relation, Table};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
+
+/// SQLite affinity of a declared type that the conversion supports.
+/// Python maps the dtype with `AFFINITIES`; this caller compares declared types.
+fn affinity(declared: &str) -> Option<&'static str> {
+    match declared.split('(').next()?.trim() {
+        "integer" | "bigint" => Some("INTEGER"),
+        "numeric" => Some("NUMERIC"),
+        "real" => Some("REAL"),
+        "text" | "character varying" | "character" => Some("TEXT"),
+        _ => None,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -230,13 +242,13 @@ fn existing_table(
             } else if normalize_type(&actual.dtype) != wanted.declared_type()? {
                 let declared = wanted.declared_type()?;
                 match (
-                    conversion::affinity(&normalize_type(&actual.dtype)),
-                    conversion::affinity(&declared),
+                    affinity(&normalize_type(&actual.dtype)),
+                    affinity(&declared),
                 ) {
                     (Some(_), Some(affinity)) if actual.pk == 0 => {
-                        conversions.push(conversion::Change {
+                        conversions.push(sqlite_conversion::Column {
                             name: c,
-                            declared,
+                            r#type: declared,
                             affinity,
                         })
                     }
@@ -274,11 +286,26 @@ fn existing_table(
         }
     }
     if !conversions.is_empty() {
-        let converted =
-            conversion::prepare(db, name, &conversions, t.columns.keys().collect(), mode)?;
-        plan.blocked.extend(converted.blocked);
+        // Python SqlMigrator: backup implies force.
+        let desired: Vec<&String> = t.columns.keys().collect();
+        let (statements, _losses, problem) = sqlite_conversion::conversion_plan(
+            db,
+            "main",
+            name,
+            &conversions,
+            &desired,
+            mode != ConversionMode::Strict,
+            mode == ConversionMode::Backup,
+        )?;
+        if let Some(problem) = problem {
+            let changes: Vec<&str> = conversions.iter().map(|c| c.name).collect();
+            plan.blocked.push(format!(
+                "unsupported 'lossless_column_conversion': skipped main.{name} ({}): {problem}",
+                changes.join(", ")
+            ));
+        }
         plan.statements
-            .splice(first_command..first_command, converted.statements);
+            .splice(first_command..first_command, statements);
     }
     let mut stmt = db.prepare("SELECT id,\"table\",\"from\",\"to\",on_update,on_delete FROM pragma_foreign_key_list(?1,'main') ORDER BY id,seq")?;
     let mut rows = stmt.query([name])?;
