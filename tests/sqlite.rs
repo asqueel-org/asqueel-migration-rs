@@ -180,3 +180,61 @@ fn optional_backup_keeps_originals_and_only_nulls_failed_conversions() {
     assert_eq!(rows, vec![(None, "001".into()), (Some(2), "2".into())]);
     assert!(plan(&db, &parse(&desired)).unwrap().aligned());
 }
+
+#[test]
+fn force_nulls_lost_values_without_a_backup_column() {
+    use asqueel_migration_rs::{apply_with_mode, ConversionMode};
+    let mut db = populated();
+    db.execute_batch(
+        "UPDATE customer SET name='0042'; INSERT INTO customer(id,name) VALUES ('b','42');",
+    )
+    .unwrap();
+    let mut desired = fixture();
+    desired["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"]
+        ["dtype"] = json!("I");
+    apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force).unwrap();
+    let rows: Vec<Option<i64>> = db
+        .prepare("SELECT name FROM customer ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![None, Some(42)]);
+    let backups: i64 = db
+        .query_row(
+            "SELECT count(*) FROM pragma_table_xinfo('customer') WHERE name='name_bck'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(backups, 0);
+    assert!(plan(&db, &parse(&desired)).unwrap().aligned());
+}
+
+#[test]
+fn force_blocks_lost_values_in_a_not_null_column() {
+    use asqueel_migration_rs::{apply_with_mode, plan_with_mode, ConversionMode};
+    let mut initial = fixture();
+    initial["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"] =
+        json!({"dtype":"T","notnull":true});
+    let mut db = Connection::open_in_memory().unwrap();
+    apply(&mut db, &parse(&initial)).unwrap();
+    db.execute("INSERT INTO customer(id,name) VALUES ('a','0042')", [])
+        .unwrap();
+    let mut desired = initial.clone();
+    desired["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"]
+        ["dtype"] = json!("I");
+    let blocked = plan_with_mode(&db, &parse(&desired), ConversionMode::Force)
+        .unwrap()
+        .blocked;
+    assert!(
+        blocked.iter().any(|reason| reason.contains("NOT NULL")),
+        "{blocked:?}"
+    );
+    assert!(apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force).is_err());
+    let unchanged: String = db
+        .query_row("SELECT name FROM customer", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(unchanged, "0042");
+}

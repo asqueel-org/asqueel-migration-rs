@@ -34,14 +34,17 @@ pub(crate) fn prepare(
     let mut result = Plan::default();
     let requested = serde_json::to_string(changes)?;
     let names = serde_json::to_string(&desired_names)?;
+    let keep = i64::from(mode == ConversionMode::Backup);
     let mut losses = std::collections::BTreeMap::new();
-    if mode == ConversionMode::Backup {
+    // Strict mode accepts no losses. Force and Backup count them first.
+    if mode != ConversionMode::Strict {
         let mut probes = stmt.query(params![
             "main",
             table,
             requested,
             Option::<String>::None,
-            names
+            names,
+            keep
         ])?;
         while let Some(row) = probes.next()? {
             let kind: String = row.get(0)?;
@@ -61,7 +64,8 @@ pub(crate) fn prepare(
         table,
         requested,
         serde_json::to_string(&losses)?,
-        names
+        names,
+        keep
     ])?;
     while let Some(row) = rows.next()? {
         let kind: String = row.get(0)?;

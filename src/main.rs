@@ -9,21 +9,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|a| a == "--postgres")
         .map(|i| args.remove(i))
         .is_some();
-    let mode = if let Some(index) = args.iter().position(|arg| arg == "--backup") {
-        args.remove(index);
-        ConversionMode::Backup
-    } else {
-        ConversionMode::Strict
+    let mut flag = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .map(|i| args.remove(i))
+            .is_some()
+    };
+    let force = flag("--force");
+    // Backup implies force.
+    let mode = match (flag("--backup"), force) {
+        (true, _) => ConversionMode::Backup,
+        (false, true) => ConversionMode::Force,
+        (false, false) => ConversionMode::Strict,
     };
     let [operation, database, model] = args.as_slice() else {
         return Err(
-            "usage: asqueel-migration-rs plan|apply [--postgres] [--backup] DATABASE_OR_DSN STRUCTURE.json".into(),
+            "usage: asqueel-migration-rs plan|apply [--postgres] [--force] [--backup] DATABASE_OR_DSN STRUCTURE.json".into(),
         );
     };
     let json = fs::read_to_string(model)?;
     if pg {
-        if mode == ConversionMode::Backup {
-            return Err("--backup is currently supported only for SQLite".into());
+        if mode != ConversionMode::Strict {
+            return Err("--force and --backup are currently supported only for SQLite".into());
         }
         let execute = match operation.as_str() {
             "apply" => true,

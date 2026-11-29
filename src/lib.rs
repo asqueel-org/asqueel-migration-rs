@@ -26,10 +26,15 @@ fn invalid<T>(reason: impl Into<String>) -> Result<T> {
 }
 
 /// Handling of values that cannot round-trip through the requested type.
+/// A value is lost when the inverse conversion does not give back the original value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ConversionMode {
+    /// A lost value blocks the migration.
     #[default]
     Strict,
+    /// Each lost value becomes NULL. No backup column is made.
+    Force,
+    /// Each lost value becomes NULL. `<column>_bck` keeps the original values.
     Backup,
 }
 

@@ -50,6 +50,10 @@ Attivare il backup sul piano e sull'applicazione della conversione.
 
 Se almeno un valore è incompatibile, SQLite conserva tutti i valori originari della colonna in `nomecolonna_bck`, con il tipo dichiarato originale. Nella colonna convertita, solo i valori incompatibili diventano `NULL`. Ogni colonna della stessa tabella è valutata individualmente. Se tutti i valori sono convertibili, il backup è superfluo e la conversione procede direttamente. Un backup precedente viene conservato anche alle esecuzioni successive. Se serve un nuovo backup con un nome già presente nel database o dichiarato nel modello, oppure il campo deve restare `NOT NULL`, la migrazione si ferma.
 
+### Modalità force
+
+Con `--force` in Rust (`ConversionMode::Force`), `force=True` in Python o `{force: true}` in JavaScript, la conversione procede anche con valori incompatibili. Ogni valore incompatibile diventa `NULL` e non viene creata nessuna colonna `nomecolonna_bck`. Un campo `NOT NULL` ferma la migrazione anche in questa modalità. `--backup` include `--force`.
+
 ### Verifica incrociata
 
 La fixture `customer_invoice.json` proviene da `asqueel/tests/cached_fetch/fixtures/reference_migration_sqlite.json`. Il test apre file temporanei condivisi fra gli eseguibili e usa i migratori Python e JavaScript originali. Richiede un ambiente Python con il checkout modificato di `asqueel-migration` basato su 0.3.5, Node con `node:sqlite` e un checkout di `asqueel-js` con le dipendenze installate. Impostare `ASQUEEL_JS` se il checkout si trova fuori dalla directory sorella.

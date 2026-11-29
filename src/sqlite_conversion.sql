@@ -1,18 +1,23 @@
--- Parameters: schema, table, requested conversions, loss counts, desired column names.
--- NULL counts request a read-only probe per column; {} selects strict conversion. The caller
--- substitutes the quoted catalog identifier. Everything else is bound data.
+-- Parameters: schema, table, requested conversions, loss counts, desired column names,
+-- backup flag. NULL counts request a read-only probe per column; {} selects strict conversion.
+-- A column with lost values gets NULL for each lost value; with the backup flag it also gets
+-- a <column>_bck copy. The caller substitutes the quoted catalog identifier. Everything else
+-- is bound data.
 WITH RECURSIVE
-inputs(s,t,changes,losses,desired_names) AS (VALUES(?,?,?,?,?)),
+inputs(s,t,changes,losses,desired_names,keep) AS (VALUES(?,?,?,?,?,?)),
 args AS (SELECT *, printf('"%w"."%w"',s,t) AS dest FROM inputs),
 requested AS (
   SELECT value->>'name' AS name, value->>'type' AS newtype,
          value->>'affinity' AS affinity FROM args,json_each(changes)
 ),
-cols AS (
+columns_found AS (
   SELECT x.*, r.newtype, r.affinity,
          (SELECT value FROM json_each(losses) WHERE key=x.name) AS lost,
          printf('"%w_bck"',x.name) AS bck, printf('"%w"',x.name) AS q
   FROM args, pragma_table_xinfo(t,s) x LEFT JOIN requested r ON r.name=x.name
+),
+cols AS (
+  SELECT c.*, coalesce(c.lost>0 AND a.keep,0) AS kept FROM columns_found c, args a
 ),
 objects AS (
   SELECT m.name,m.type,m.sql FROM __CATALOG__ m,args WHERE m.tbl_name=t AND m.sql IS NOT NULL
@@ -56,7 +61,7 @@ matches AS (
 ),
 edits AS (
   SELECT pos,name,spelling||' '||newtype||substr(rest,length(type)+1) ||coalesce((SELECT ', '||bck||' '||cols.type||
-    ' DEFAULT (NULL /* asqueel:conversion-backup */)' FROM cols WHERE cols.name=matches.name AND lost>0),'') AS replacement
+    ' DEFAULT (NULL /* asqueel:conversion-backup */)' FROM cols WHERE cols.name=matches.name AND kept),'') AS replacement
   FROM matches WHERE substr(rest,1,length(type))=type COLLATE NOCASE
     AND (length(rest)=length(type) OR instr(char(9,10,13,32),substr(rest,length(type)+1,1))>0)
 ),
@@ -93,16 +98,18 @@ copy_columns AS (
               ELSE coalesce(v.projected,v.old) END AS copied,
          CASE WHEN v.lost>0 THEN
            'CASE WHEN ('||p.condition||') THEN ('||a.condition||') ELSE '||v.stored||' IS NULL END'||
-           ' AND typeof(n.'||v.bck||')=typeof('||v.old||') AND (+n.'||v.bck||' COLLATE BINARY) IS (+'||v.old||' COLLATE BINARY)'
+           CASE WHEN v.kept THEN
+             ' AND typeof(n.'||v.bck||')=typeof('||v.old||') AND (+n.'||v.bck||' COLLATE BINARY) IS (+'||v.old||' COLLATE BINARY)'
+           ELSE '' END
               ELSE a.condition END AS verified
   FROM values_to_check v JOIN checks a ON a.name=v.name AND a.phase='stored'
   LEFT JOIN checks p ON p.name=v.name AND p.phase='projected' ORDER BY v.cid
 ),
 pieces AS (
   SELECT a AS rid,dest,s,t,
-    (SELECT group_concat(q||CASE WHEN lost>0 THEN ','||bck ELSE '' END,',') FROM copy_columns) AS names,
+    (SELECT group_concat(q||CASE WHEN kept THEN ','||bck ELSE '' END,',') FROM copy_columns) AS names,
     (SELECT group_concat('+'||q||' AS '||q,',') FROM values_to_check) AS raw,
-    (SELECT group_concat(copied||CASE WHEN lost>0 THEN ','||old ELSE '' END,',') FROM copy_columns) AS converted,
+    (SELECT group_concat(copied||CASE WHEN kept THEN ','||old ELSE '' END,',') FROM copy_columns) AS converted,
     (SELECT group_concat('('||verified||')',' AND ') FROM copy_columns) AS exact,
     (SELECT group_concat('('||convertible||')',' AND ') FROM copy_columns WHERE lost IS NULL) AS preflight,
     'CREATE TABLE '||dest||' ('|| (SELECT group_concat(coalesce(replacement,clause),', ') FROM
@@ -123,7 +130,7 @@ issues AS (
   UNION ALL SELECT name||': NOT NULL prevents replacing incompatible values' FROM cols
     WHERE lost>0 AND "notnull"
   UNION ALL SELECT c.name||': backup column name already in use' FROM cols c,args
-    WHERE c.lost>0 AND (EXISTS(SELECT 1 FROM cols WHERE name=(c.name||'_bck') COLLATE NOCASE)
+    WHERE c.kept AND (EXISTS(SELECT 1 FROM cols WHERE name=(c.name||'_bck') COLLATE NOCASE)
       OR EXISTS(SELECT 1 FROM json_each(desired_names) WHERE value=(c.name||'_bck') COLLATE NOCASE))
 ),
 script(ord,kind,sql) AS (
@@ -142,8 +149,8 @@ script(ord,kind,sql) AS (
   UNION ALL SELECT 10,'sql','INSERT OR ABORT INTO '||dest||' ('||rid||','||names||') SELECT o.'||rid||','||converted||' FROM temp.__asq_rows AS o' FROM pieces
   UNION ALL SELECT 11,'sql','INSERT INTO temp.__asq_verify SELECT nullif((SELECT count(*) FROM temp.__asq_rows)=(SELECT count(*) FROM '||dest||
     ') AND NOT EXISTS(SELECT 1 FROM temp.__asq_rows AS o LEFT JOIN '||dest||' AS n ON n.'||rid||'=o.'||rid||' WHERE n.'||rid||' IS NULL OR NOT ('||exact||')),0)' FROM pieces
-  UNION ALL SELECT 11.5,'sql','INSERT INTO temp.__asq_verify SELECT nullif(count(*)='||lost||',0) FROM '||
-    dest||' WHERE '||bck||' IS NOT NULL AND '||q||' IS NULL' FROM cols,args WHERE lost>0
+  UNION ALL SELECT 11.5,'sql','INSERT INTO temp.__asq_verify SELECT nullif(count(*)='||lost||',0) FROM temp.__asq_rows AS o JOIN '||
+    dest||' AS n ON n.'||rid||'=o.'||rid||' WHERE o.'||q||' IS NOT NULL AND n.'||q||' IS NULL' FROM cols,pieces WHERE lost>0
   UNION ALL SELECT 12,'sql','DELETE FROM '||printf('"%w".sqlite_sequence',s)||' WHERE name='||quote(t)||' AND EXISTS(SELECT 1 FROM temp.__asq_sequence)' FROM args WHERE EXISTS(SELECT 1 FROM __CATALOG__ WHERE name='sqlite_sequence')
   UNION ALL SELECT 13,'sql','INSERT INTO '||printf('"%w".sqlite_sequence',s)||'(name,seq) SELECT '||quote(t)||',seq FROM temp.__asq_sequence' FROM args WHERE EXISTS(SELECT 1 FROM __CATALOG__ WHERE name='sqlite_sequence')
   UNION ALL SELECT 14,'sql',substr(sql,1,k)||printf('"%w".',s)||substr(sql,k+1) FROM args,
