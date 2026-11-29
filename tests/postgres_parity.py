@@ -169,13 +169,14 @@ def check_refusals(root, server):
     with psycopg.connect(**params) as db:
         assert not db.execute("""SELECT 1 FROM information_schema.columns WHERE table_schema='app'
             AND table_name='customer' AND column_name IN ('note','status')""").fetchone()
-        # bytea -> text is not a supported conversion, so the plan stays blocked.
-        db.execute("ALTER TABLE app.customer ALTER COLUMN name TYPE bytea USING convert_to(name, 'UTF8')")
     assert state(params)[:2] == before[:2]
+    with psycopg.connect(**params) as db:
+        # boolean -> numeric has no conversion; the populated column refuses the plan.
+        db.execute("ALTER TABLE app.invoice ALTER COLUMN total TYPE boolean USING total > 0")
     refused = rust("plan",params,unlinked)
-    assert json.loads(refused.stdout)["blocked"]
+    assert refused.returncode and "Incompatible data type change" in refused.stderr, refused.stderr
     assert rust("apply",params,unlinked).returncode
-    print("Existing orphan: DDL rolled back; incompatible type: plan blocked")
+    print("Existing orphan: DDL rolled back; incompatible type: plan refused")
 
 
 if __name__ == "__main__":

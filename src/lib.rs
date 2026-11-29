@@ -1,8 +1,9 @@
 //! Additive migrations for the main SQLite schema, driven by structure-1.0.
+mod command_builder;
 mod conversion;
 mod model;
 pub mod pg;
-mod pg_conversion;
+mod pg_writer;
 
 pub use model::Structure;
 use model::{list, quote, Relation, Table};

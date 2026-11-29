@@ -24,6 +24,8 @@ ENGINES = ("python", "rust")
 LOSS = "conversion would lose values"
 NOT_NULL = "value: NOT NULL prevents replacing incompatible values"
 COLLISION = "value: backup column name already in use"
+# information_schema.columns.data_type of the converted column, per target dtype.
+DATA_TYPE = {"I": "integer", "N": "numeric", "A": "character varying"}
 
 # Each case: source column, target column, stored rows, and the result per mode.
 # A result is a blocking reason, or (row 1 after apply, type of the backup column or None).
@@ -52,6 +54,21 @@ CASES = {
         "default": NOT_NULL,
         "force": NOT_NULL,
         "backup": NOT_NULL,
+    }),
+    "numeric_scale": (("N", "10,2"), ("N", "10,0"), ["42.50"], {
+        "default": LOSS,
+        "force": ((None,), None),
+        "backup": ((None, "42.50"), "numeric"),
+    }),
+    "varchar_shrink": (("A", "0:10"), ("A", "0:3"), ["'abcdef'"], {
+        "default": LOSS,
+        "force": ((None,), None),
+        "backup": ((None, "abcdef"), "character varying"),
+    }),
+    "varchar_widening": (("A", "0:3"), ("A", "0:10"), ["'abc'"], {
+        "default": (("abc",), None),
+        "force": (("abc",), None),
+        "backup": (("abc",), None),
     }),
     "collision": (("T", None), ("I", None), ["'0042'"], {
         "default": LOSS,
@@ -150,7 +167,7 @@ def check(server, root, case, mode, engine):
     assert reason is None, (case, mode, engine, reason)
     row, backup = outcome
     names, rows = after
-    expected_names = [("id", "integer"), ("value", "integer")]
+    expected_names = [("id", "integer"), ("value", DATA_TYPE[target[0]])]
     if extra:
         expected_names.append(("value_bck", "text"))
     if backup:

@@ -1,8 +1,9 @@
 //! Additive structure-1.0 migrations on a PostgreSQL connection.
+use crate::command_builder::{Attributes, CommandBuilder, Item, TableDict};
 use crate::model::{list, literal, quote, Column, Dialect, Index, Relation};
-use crate::pg_conversion::{stored_dtype, Conversion};
+use crate::pg_writer::alter_table_commands;
 use crate::{invalid, ConversionMode, Plan, Result, Structure};
-use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls};
+use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn full(schema: &str, table: &str) -> String {
@@ -63,22 +64,24 @@ pub(crate) fn column_definition(name: &str, c: &Column) -> Result<String> {
 }
 
 #[derive(Default)]
-struct Catalog {
+pub(crate) struct Catalog {
     schemas: BTreeSet<String>,
     objects: BTreeSet<(String, String)>,
-    tables: BTreeMap<(String, String), StoredTable>,
+    pub(crate) tables: BTreeMap<(String, String), StoredTable>,
 }
 
 #[derive(Default)]
-struct StoredTable {
-    columns: BTreeMap<String, StoredColumn>,
+pub(crate) struct StoredTable {
+    pub(crate) columns: BTreeMap<String, StoredColumn>,
     pk: Vec<String>,
     indexes: Vec<Vec<(String, bool)>>,
     fks: Vec<ForeignKey>,
     populated: bool,
 }
-struct StoredColumn {
-    dtype: String,
+pub(crate) struct StoredColumn {
+    format_type: String,
+    /// Python reader: dtype and size of the column, as in the structure.
+    pub(crate) attributes: Attributes,
     required: bool,
     default: Option<String>,
     generated: bool,
@@ -124,6 +127,69 @@ fn action(code: &str) -> &str {
     }
 }
 
+/// Python `PG_TYPES_DICT` of the reader. An unknown type reads as `T`.
+fn pg_types_dict(data_type: &str) -> &'static str {
+    match data_type {
+        "bigint" => "L",
+        "boolean" => "B",
+        "bytea" => "O",
+        "character varying" => "A",
+        "character" => "C",
+        "date" => "D",
+        "double precision" => "R",
+        "integer" => "I",
+        "jsonb" => "jsonb",
+        "money" => "M",
+        "numeric" => "N",
+        "real" => "R",
+        "smallint" => "I",
+        "text" => "T",
+        "time with time zone" => "HZ",
+        "time without time zone" => "H",
+        "timestamp with time zone" => "DHZ",
+        "timestamp without time zone" => "DH",
+        "tsvector" => "TSV",
+        "vector" => "VEC",
+        _ => "T",
+    }
+}
+
+/// Python `PgReader.fetch_base_structure`: dtype and size of one column.
+/// `format_type` carries the length, precision and scale in parentheses.
+fn attributes(format_type: String, notnull: bool, default: Option<String>) -> Attributes {
+    let (data_type, modifier) = match format_type.split_once('(') {
+        Some((head, rest)) => {
+            let (inner, tail) = rest.split_once(')').unwrap_or((rest, ""));
+            (format!("{head}{tail}"), Some(inner.to_owned()))
+        }
+        None => (format_type, None),
+    };
+    let mut dtype = pg_types_dict(&data_type).to_owned();
+    let mut size = None;
+    if dtype == "N" {
+        size = modifier;
+    } else if dtype == "A" {
+        match modifier {
+            Some(length) => size = Some(format!("0:{length}")),
+            None => dtype = "T".into(),
+        }
+    } else if dtype == "C" {
+        size = modifier;
+    }
+    if default.is_some_and(|d| d.starts_with("nextval(")) {
+        if dtype == "L" {
+            dtype = "serial".into();
+        } else if data_type == "integer" {
+            dtype = "serial4".into();
+        }
+    }
+    Attributes {
+        dtype,
+        size,
+        notnull,
+    }
+}
+
 fn read_table(db: &mut impl GenericClient, oid: u32) -> Result<StoredTable> {
     let mut t = StoredTable::default();
     for row in db.query(
@@ -138,7 +204,8 @@ fn read_table(db: &mut impl GenericClient, oid: u32) -> Result<StoredTable> {
         t.columns.insert(
             row.get(0),
             StoredColumn {
-                dtype: row.get(1),
+                attributes: attributes(row.get(1), row.get(2), row.get(3)),
+                format_type: row.get(1),
                 required: row.get(2),
                 default: row.get(3),
                 generated: row.get(4),
@@ -251,14 +318,14 @@ fn matches_column(c: &Column, actual: &StoredColumn, pk: bool) -> Result<bool> {
     }
     if serial(c) {
         return Ok(sequence
-            && actual.dtype
+            && actual.format_type
                 == if c.dtype == "serial" {
                     "bigint"
                 } else {
                     "integer"
                 });
     }
-    if actual.dtype != ty {
+    if actual.format_type != ty {
         return Ok(false);
     }
     if sequence {
@@ -276,73 +343,16 @@ fn matches_column(c: &Column, actual: &StoredColumn, pk: bool) -> Result<bool> {
     })
 }
 
-/// Return the conversion when the type is the only difference and the pair is supported.
-fn conversion(
-    (schema, table, name): (&str, &str, &str),
-    c: &Column,
-    actual: &StoredColumn,
-    pk: bool,
-) -> Result<Option<Conversion>> {
-    if pk
-        || serial(c)
-        || actual.generated
-        || actual.identity
-        || actual.unique
-        || actual.required != c.required()?
-        || c.sqldefault.is_some()
-        || actual.default.is_some()
-    {
-        return Ok(None);
-    }
-    let Some(old) = stored_dtype(&actual.dtype) else {
-        return Ok(None);
-    };
-    let new_type = declared(c)?;
-    Ok(Conversion::new(
-        schema,
-        table,
-        name,
-        (old, &c.dtype),
-        (&actual.dtype, &new_type),
-    ))
-}
-
-/// Plan a supported type change. `count` runs the probe and returns the lost
-/// value count and the NULL count. A NOT NULL column or a used backup name
-/// blocks a conversion that loses values. Strict mode blocks every loss.
-fn convert(
-    plan: &mut Plan,
-    conv: Conversion,
-    required: bool,
-    used: &BTreeSet<String>,
-    mode: ConversionMode,
-    count: &mut dyn FnMut(&str) -> Result<(i64, i64)>,
-) -> Result<()> {
-    let (lost, nulls) = count(&conv.probe())?;
-    if lost == 0 {
-        plan.statements.extend(conv.lossless());
-        return Ok(());
-    }
-    let name = &conv.column;
-    let problem = if required {
-        Some(format!(
-            "{name}: NOT NULL prevents replacing incompatible values"
-        ))
-    } else if mode == ConversionMode::Strict {
-        Some("conversion would lose values".to_owned())
-    } else if mode == ConversionMode::Backup && used.contains(&format!("{name}_bck").to_lowercase())
-    {
-        Some(format!("{name}: backup column name already in use"))
-    } else {
-        None
-    };
-    match problem {
-        Some(problem) => plan
-            .blocked
-            .push(format!("{} ({}): {problem}", conv.table, quote(name))),
-        None => plan.statements.extend(conv.lossy(mode, lost, nulls)),
-    }
-    Ok(())
+/// Rust scope: only a type change converts a column. A change of NOT NULL,
+/// default, identity, generation or uniqueness still blocks the plan.
+fn type_change_only(c: &Column, actual: &StoredColumn, pk: bool) -> Result<bool> {
+    Ok(!serial(c)
+        && !actual.generated
+        && !actual.identity
+        && !actual.unique
+        && actual.required == (pk || c.required()?)
+        && c.sqldefault.is_none()
+        && actual.default.is_none())
 }
 
 fn index_signature(i: &Index) -> Vec<(String, bool)> {
@@ -356,9 +366,17 @@ fn build(
     desired: &Structure,
     catalog: &Catalog,
     mode: ConversionMode,
-    count: &mut dyn FnMut(&str) -> Result<(i64, i64)>,
+    execute: &mut dyn FnMut(&str) -> Result<Row>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    // Python SqlMigrator: backup implies force.
+    let mut builder = CommandBuilder {
+        force: mode != ConversionMode::Strict,
+        backup: mode == ConversionMode::Backup,
+        skipped: Vec::new(),
+        sql_structure: catalog,
+        execute,
+    };
     let mut relations = Vec::new();
     let mut occupied = catalog.objects.clone();
     for (schema, model) in desired.schemas(Dialect::Postgres)? {
@@ -376,27 +394,53 @@ fn build(
                     .push(format!("{table}: existing object is not an ordinary table"));
                 continue;
             }
+            let mut table_dict = TableDict::default();
             if let Some(old) = old {
                 if pk != old.pk {
                     plan.blocked.push(format!("{table}: primary key differs"));
                 }
-                let used: BTreeSet<String> = old
-                    .columns
-                    .keys()
-                    .chain(t.columns.keys())
-                    .map(|n| n.to_lowercase())
-                    .collect();
                 for (n, node) in &t.columns {
                     let c = &node.attributes;
+                    let mut item = Item {
+                        schema_name: schema,
+                        table_name: name,
+                        entity_name: n,
+                        attributes: c,
+                        orm_columns: &t.columns,
+                        rebuilt: false,
+                    };
                     if let Some(a) = old.columns.get(n) {
                         if matches_column(c, a, pk.contains(n))? {
                             continue;
                         }
-                        match conversion((schema, name, n), c, a, pk.contains(n))? {
-                            Some(conv) => convert(&mut plan, conv, a.required, &used, mode, count)?,
-                            None => plan
-                                .blocked
-                                .push(format!("{table}.{}: column definition differs", quote(n))),
+                        // Python diff: one changed_column event per changed attribute.
+                        let actual = &a.attributes;
+                        let dtype_changed = actual.dtype != c.dtype;
+                        let size_changed = actual.size != c.size;
+                        if !type_change_only(c, a, pk.contains(n))?
+                            || !(dtype_changed || size_changed)
+                        {
+                            plan.blocked
+                                .push(format!("{table}.{}: column definition differs", quote(n)));
+                            continue;
+                        }
+                        if dtype_changed {
+                            builder.changed_column(
+                                &mut item,
+                                &mut table_dict,
+                                "dtype",
+                                Some(&actual.dtype),
+                                Some(&c.dtype),
+                            )?;
+                        }
+                        if size_changed {
+                            builder.changed_column(
+                                &mut item,
+                                &mut table_dict,
+                                "size",
+                                actual.size.as_deref(),
+                                c.size.as_deref(),
+                            )?;
                         }
                     } else if old.populated
                         && c.required()?
@@ -410,10 +454,7 @@ fn build(
                             quote(n)
                         ));
                     } else {
-                        plan.statements.push(format!(
-                            "ALTER TABLE {table} ADD COLUMN {}",
-                            column_definition(n, c)?
-                        ));
+                        CommandBuilder::added_column(&item, &mut table_dict)?;
                     }
                 }
             } else {
@@ -427,6 +468,13 @@ fn build(
                 }
                 plan.statements
                     .push(format!("CREATE TABLE {table} ({})", defs.join(", ")));
+            }
+            // Python executor order: pre_commands, column fragments, indexes, post_commands.
+            plan.statements.append(&mut table_dict.pre_commands);
+            if !table_dict.columns.is_empty() {
+                let column_fragments: Vec<String> = table_dict.columns.values().cloned().collect();
+                plan.statements
+                    .extend(alter_table_commands(&table, &column_fragments));
             }
             for node in t.indexes.values() {
                 let i = &node.attributes;
@@ -465,9 +513,11 @@ fn build(
                     quote(r.constraint_name.as_deref().unwrap_or(id)),list(&r.columns),full(&r.related_schema,&r.related_table),
                     list(&r.related_columns),fk.update,fk.delete,if fk.deferrable {" DEFERRABLE"}else{""},if fk.deferred {" INITIALLY DEFERRED"}else{""}));
             }
+            plan.statements.append(&mut table_dict.post_commands);
         }
     }
     plan.statements.extend(relations);
+    plan.blocked.append(&mut builder.skipped);
     Ok(plan)
 }
 
@@ -476,12 +526,9 @@ fn setup(db: &mut impl GenericClient) -> Result<()> {
     Ok(())
 }
 
-/// Return the lost value count and the NULL count of a conversion probe.
-fn counter(db: &mut impl GenericClient) -> impl FnMut(&str) -> Result<(i64, i64)> + '_ {
-    move |sql| {
-        let row = db.query_one(sql, &[])?;
-        Ok((row.get(0), row.get(1)))
-    }
+/// Python `self.db.execute(sql).fetchone()` on the plan transaction.
+fn fetchone(db: &mut impl GenericClient) -> impl FnMut(&str) -> Result<Row> + '_ {
+    move |sql| Ok(db.query_one(sql, &[])?)
 }
 
 /// Compare the managed catalog in one read-only snapshot.
@@ -498,7 +545,7 @@ pub fn plan_with_mode(db: &mut Client, desired: &Structure, mode: ConversionMode
         .start()?;
     setup(&mut tx)?;
     let catalog = read_catalog(&mut tx, desired)?;
-    let p = build(desired, &catalog, mode, &mut counter(&mut tx))?;
+    let p = build(desired, &catalog, mode, &mut fetchone(&mut tx))?;
     tx.commit()?;
     Ok(p)
 }
@@ -514,7 +561,7 @@ pub fn apply_with_mode(db: &mut Client, desired: &Structure, mode: ConversionMod
     setup(&mut tx)?;
     tx.query_one("SELECT pg_advisory_xact_lock(1909237021,1)", &[])?;
     let catalog = read_catalog(&mut tx, desired)?;
-    let p = build(desired, &catalog, mode, &mut counter(&mut tx))?;
+    let p = build(desired, &catalog, mode, &mut fetchone(&mut tx))?;
     if !p.blocked.is_empty() {
         return invalid(p.blocked.join("\n"));
     }
@@ -522,7 +569,7 @@ pub fn apply_with_mode(db: &mut Client, desired: &Structure, mode: ConversionMod
         tx.execute(sql, &[])?;
     }
     let catalog = read_catalog(&mut tx, desired)?;
-    if !build(desired, &catalog, mode, &mut counter(&mut tx))?.aligned() {
+    if !build(desired, &catalog, mode, &mut fetchone(&mut tx))?.aligned() {
         return invalid("PostgreSQL schema did not converge");
     }
     tx.commit()?;
