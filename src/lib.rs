@@ -2,6 +2,7 @@
 mod conversion;
 mod model;
 pub mod pg;
+mod pg_conversion;
 
 pub use model::Structure;
 use model::{list, quote, Relation, Table};

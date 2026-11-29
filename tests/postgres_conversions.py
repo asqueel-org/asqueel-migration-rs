@@ -1,117 +1,178 @@
-"""Record how the Python migrator converts a populated PostgreSQL column.
+"""Compare how Python and Rust convert a populated PostgreSQL column.
 
-The test runs in a disposable PostgreSQL cluster. It records the current
-Python behaviour as the reference for the Rust port. Comments mark each
-result that differs from the SQLite behaviour of the three engines.
+The test runs in a disposable PostgreSQL cluster. A value is lost when the
+inverse conversion does not give back the original value. On loss, the
+default mode blocks, force writes NULL, and backup writes NULL and keeps the
+original value in <column>_bck. A NOT NULL column blocks a loss in every mode.
 """
+import json
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from asqueel_migration import JsonStructureProducer, apply_migration, database_for, plan_migration
-from postgres_parity import cluster
+from postgres_parity import RUST, cluster
 
 MODES = ("default", "force", "backup")
-BLOCKED = "blocked"
-USING_T_I = ("ALTER COLUMN \"value\" TYPE integer USING CASE WHEN \"value\" IS NULL THEN NULL "
-             "WHEN \"value\" ~ '^-?[0-9]+$' THEN \"value\"::integer ELSE NULL END;")
-BACKUP_T = 'ADD COLUMN "value__T" text;'
+ENGINES = ("python", "rust")
+LOSS = "conversion would lose values"
+NOT_NULL = "value: NOT NULL prevents replacing incompatible values"
+COLLISION = "value: backup column name already in use"
 
-# Each case: source column, target column, stored literal, and the result per mode.
-# A result is BLOCKED or (fragment of the planned SQL, row 1 after apply, backup column kept).
+# Each case: source column, target column, stored rows, and the result per mode.
+# A result is a blocking reason, or (row 1 after apply, type of the backup column or None).
 CASES = {
-    "exact": (("T", None), ("I", None), "'42'", {
-        # SQLite converts a reversible value without any option.
-        "default": BLOCKED,
-        "force": (USING_T_I, ("42",), None),
-        "backup": (BACKUP_T, ("42",), None),
+    "exact": (("T", None), ("I", None), ["'42'"], {
+        "default": (("42",), None),
+        "force": (("42",), None),
+        "backup": (("42",), None),
     }),
-    "leading_zeros": (("T", None), ("I", None), "'0042'", {
-        "default": BLOCKED,
-        # SQLite counts '0042' -> 42 as a loss. Here no option keeps '0042'.
-        "force": (USING_T_I, ("42",), None),
-        "backup": (BACKUP_T, ("42",), None),
+    "leading_zeros": (("T", None), ("I", None), ["'0042'"], {
+        "default": LOSS,
+        "force": ((None,), None),
+        "backup": ((None, "0042"), "text"),
     }),
-    "rounding": (("N", "10,2"), ("I", None), "42.50", {
-        # A direct ALTER TYPE rounds 42.50 to 43 in every mode, without a block or a backup.
-        "default": ('ALTER COLUMN "value" TYPE integer;', ("43",), None),
-        "force": ('ALTER COLUMN "value" TYPE integer;', ("43",), None),
-        "backup": ('ALTER COLUMN "value" TYPE integer;', ("43",), None),
+    "rounding": (("N", "10,2"), ("I", None), ["42.50"], {
+        "default": LOSS,
+        "force": ((None,), None),
+        "backup": ((None, "42.50"), "numeric"),
     }),
-    "invalid": (("T", None), ("I", None), "'abc'", {
-        "default": BLOCKED,
-        "force": (USING_T_I, (None,), None),
-        # SQLite names the backup value_bck and creates it only on loss.
-        "backup": (BACKUP_T, (None, "abc"), "value__T"),
+    "invalid": (("T", None), ("I", None), ["'abc'"], {
+        "default": LOSS,
+        "force": ((None,), None),
+        "backup": ((None, "abc"), "text"),
+    }),
+    "not_null": (("T", None, True), ("I", None, True), ["'0042'"], {
+        "default": NOT_NULL,
+        "force": NOT_NULL,
+        "backup": NOT_NULL,
+    }),
+    "collision": (("T", None), ("I", None), ["'0042'"], {
+        "default": LOSS,
+        # The declared value_bck column stays NULL.
+        "force": ((None, None), None),
+        "backup": COLLISION,
     }),
 }
 
 
-def structure(dbname, dtype, size):
-    column = {"name": "value", "dtype": dtype, **({"size": size} if size else {})}
+def structure(dbname, dtype, size, notnull=False, extra=()):
+    column = {"name": "value", "dtype": dtype, **({"size": size} if size else {}),
+              **({"notnull": True} if notnull else {})}
     return JsonStructureProducer({"db": dbname, "schemas": [{"name": "app", "tables": [{
         "name": "item", "pkey": "id",
-        "columns": [{"name": "id", "dtype": "I", "notnull": True}, column]}]}]}).get_json_struct()
+        "columns": [{"name": "id", "dtype": "I", "notnull": True}, column, *extra]}]}]}).get_json_struct()
 
 
-def migrate(params, model, **options):
+def normalized(text):
+    return re.sub(r"\s+", " ", text).strip().rstrip(";")
+
+
+def python(params, model, mode):
+    """Return (planned SQL, blocking reason) after the Python migrator runs."""
+    options = {"force": mode == "force", "backup": mode == "backup"}
     db = database_for("postgres", params, application_schemas=["app"])
     try:
         plan = plan_migration(db, model, **options)
+        if plan["skipped"]:
+            try:
+                apply_migration(db, model, expected_plan=plan["plan_id"], **options)
+            except Exception:
+                pass
+            else:
+                raise AssertionError("Python applied a skipped change")
+            [reason] = plan["skipped"]
+            return None, reason.split("): ", 1)[1]
         result = apply_migration(db, model, expected_plan=plan["plan_id"], **options)
         assert result["verified"], result
-        return plan["sql"], result["backups"]
+        return normalized(plan["sql"]), None
     finally:
         db.closeConnection()
 
 
-def columns(db):
-    return [name for (name,) in db.execute("""SELECT column_name FROM information_schema.columns
-        WHERE table_schema='app' AND table_name='item' ORDER BY ordinal_position""")]
+def rust(params, model, mode, root):
+    """Return (planned SQL, blocking reason) after the Rust migrator runs."""
+    path = root / f"{params['dbname']}.json"
+    path.write_text(json.dumps(model))
+    flags = {"default": [], "force": ["--force"], "backup": ["--backup"]}[mode]
+
+    def run(op):
+        return subprocess.run([RUST, op, "--postgres", *flags, make_conninfo(**params), str(path)],
+                              capture_output=True, text=True)
+    planned = run("plan")
+    assert planned.returncode == 0, planned.stderr
+    plan = json.loads(planned.stdout)
+    if plan["blocked"]:
+        assert run("apply").returncode, "Rust applied a blocked plan"
+        [reason] = plan["blocked"]
+        return None, reason.split("): ", 1)[1]
+    applied = run("apply")
+    assert applied.returncode == 0, applied.stderr
+    return normalized(";\n".join(plan["statements"])), None
 
 
-def check(server, case, mode):
-    source, target, literal, expected = CASES[case]
-    dbname = f"conv_{case}_{mode}"
-    params = {**server, "dbname": dbname}
-    migrate(params, structure(dbname, *source))
+def state(params):
     with psycopg.connect(**params) as db:
-        db.execute(sql.SQL("INSERT INTO app.item VALUES (1, {}), (2, NULL)").format(sql.SQL(literal)))
-    options = {"force": mode == "force", "backup": mode == "backup"}
-    outcome = expected[mode]
-    if outcome == BLOCKED:
-        try:
-            migrate(params, structure(dbname, *target), **options)
-        except Exception as error:
-            assert "non-empty column" in str(error), error
-        else:
-            raise AssertionError(f"{case}/{mode}: conversion was not blocked")
-        with psycopg.connect(**params) as db:
-            assert columns(db) == ["id", "value"]
-            assert db.execute("SELECT data_type FROM information_schema.columns "
-                              "WHERE table_schema='app' AND column_name='value'").fetchone() == ("text",)
-        return "blocked"
-    fragment, row, backup = outcome
-    statements, backups = migrate(params, structure(dbname, *target), **options)
-    assert fragment in statements, statements
-    assert list(backups) == (["app.item.value"] if backup else []), backups
-    with psycopg.connect(**params) as db:
-        names = columns(db)
-        assert names == ["id", "value", *([backup] if backup else [])], names
-        projection = sql.SQL(",").join(sql.SQL("{}::text").format(sql.Identifier(n)) for n in names[1:])
+        names = db.execute("""SELECT column_name, data_type FROM information_schema.columns
+            WHERE table_schema='app' AND table_name='item' ORDER BY ordinal_position""").fetchall()
+        projection = sql.SQL(",").join(sql.SQL("{}::text").format(sql.Identifier(n)) for n, _ in names[1:])
         rows = db.execute(sql.SQL("SELECT {} FROM app.item ORDER BY id").format(projection)).fetchall()
-        assert rows == [row, (None,) * len(row)], rows
-    return f"row 1 = {row}" + (f", backup {backup} kept" if backup else "")
+    return names, rows
+
+
+def check(server, root, case, mode, engine):
+    source, target, literals, expected = CASES[case]
+    dbname = f"conv_{case}_{mode}_{engine}"
+    params = {**server, "dbname": dbname}
+    extra = [{"name": "value_bck", "dtype": "T"}] if case == "collision" else []
+    python(params, structure(dbname, *source, extra=extra), "default")
+    nullable = len(source) < 3
+    with psycopg.connect(**params) as db:
+        values = [f"({i}, {literal})" for i, literal in enumerate(literals, 1)]
+        if nullable:
+            values.append(f"({len(values) + 1}, NULL)")
+        db.execute(sql.SQL("INSERT INTO app.item VALUES " + ", ".join(values)))
+    before = state(params)
+    model = structure(dbname, *target, extra=extra)
+    statements, reason = python(params, model, mode) if engine == "python" else rust(params, model, mode, root)
+    outcome = expected[mode]
+    after = state(params)
+    if isinstance(outcome, str):
+        assert reason == outcome, (case, mode, engine, reason)
+        assert after == before, (case, mode, engine, after)
+        return statements, after, f"blocked: {reason}"
+    assert reason is None, (case, mode, engine, reason)
+    row, backup = outcome
+    names, rows = after
+    expected_names = [("id", "integer"), ("value", "integer")]
+    if extra:
+        expected_names.append(("value_bck", "text"))
+    if backup:
+        expected_names.append(("value_bck", backup))
+    assert names == expected_names, (case, mode, engine, names)
+    assert rows[0] == row, (case, mode, engine, rows)
+    if nullable:
+        assert rows[-1] == (None,) * len(row), (case, mode, engine, rows)
+    return statements, after, f"row 1 = {row}" + (f", value_bck {backup}" if backup else "")
 
 
 if __name__ == "__main__":
     if not all(shutil.which(cmd) for cmd in ("initdb", "pg_ctl")):
         raise SystemExit("PostgreSQL initdb and pg_ctl must be on PATH")
     with TemporaryDirectory(prefix="asqpg-", dir="/tmp") as tmp:
-        with cluster(Path(tmp)) as server:
+        root = Path(tmp)
+        with cluster(root) as server:
             for case in CASES:
                 for mode in MODES:
-                    print(f"{case:14} {mode:8} {check(server, case, mode)}")
+                    py_sql, py_state, summary = check(server, root, case, mode, "python")
+                    rs_sql, rs_state, _ = check(server, root, case, mode, "rust")
+                    assert rs_sql == py_sql, (case, mode, py_sql, rs_sql)
+                    assert rs_state == py_state, (case, mode, py_state, rs_state)
+                    print(f"{case:14} {mode:8} {summary}")
+    print(f"Python and Rust agree on {len(CASES) * len(MODES)} PostgreSQL conversions.")

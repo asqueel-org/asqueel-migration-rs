@@ -1,6 +1,7 @@
 //! Additive structure-1.0 migrations on a PostgreSQL connection.
 use crate::model::{list, literal, quote, Column, Dialect, Index, Relation};
-use crate::{invalid, Plan, Result, Structure};
+use crate::pg_conversion::{stored_dtype, Conversion};
+use crate::{invalid, ConversionMode, Plan, Result, Structure};
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -275,6 +276,75 @@ fn matches_column(c: &Column, actual: &StoredColumn, pk: bool) -> Result<bool> {
     })
 }
 
+/// Return the conversion when the type is the only difference and the pair is supported.
+fn conversion(
+    (schema, table, name): (&str, &str, &str),
+    c: &Column,
+    actual: &StoredColumn,
+    pk: bool,
+) -> Result<Option<Conversion>> {
+    if pk
+        || serial(c)
+        || actual.generated
+        || actual.identity
+        || actual.unique
+        || actual.required != c.required()?
+        || c.sqldefault.is_some()
+        || actual.default.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(old) = stored_dtype(&actual.dtype) else {
+        return Ok(None);
+    };
+    let new_type = declared(c)?;
+    Ok(Conversion::new(
+        schema,
+        table,
+        name,
+        (old, &c.dtype),
+        (&actual.dtype, &new_type),
+    ))
+}
+
+/// Plan a supported type change. `count` runs the probe and returns the lost
+/// value count and the NULL count. A NOT NULL column or a used backup name
+/// blocks a conversion that loses values. Strict mode blocks every loss.
+fn convert(
+    plan: &mut Plan,
+    conv: Conversion,
+    required: bool,
+    used: &BTreeSet<String>,
+    mode: ConversionMode,
+    count: &mut dyn FnMut(&str) -> Result<(i64, i64)>,
+) -> Result<()> {
+    let (lost, nulls) = count(&conv.probe())?;
+    if lost == 0 {
+        plan.statements.extend(conv.lossless());
+        return Ok(());
+    }
+    let name = &conv.column;
+    let problem = if required {
+        Some(format!(
+            "{name}: NOT NULL prevents replacing incompatible values"
+        ))
+    } else if mode == ConversionMode::Strict {
+        Some("conversion would lose values".to_owned())
+    } else if mode == ConversionMode::Backup && used.contains(&format!("{name}_bck").to_lowercase())
+    {
+        Some(format!("{name}: backup column name already in use"))
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => plan
+            .blocked
+            .push(format!("{} ({}): {problem}", conv.table, quote(name))),
+        None => plan.statements.extend(conv.lossy(mode, lost, nulls)),
+    }
+    Ok(())
+}
+
 fn index_signature(i: &Index) -> Vec<(String, bool)> {
     i.columns
         .iter()
@@ -282,7 +352,12 @@ fn index_signature(i: &Index) -> Vec<(String, bool)> {
         .collect()
 }
 
-fn build(desired: &Structure, catalog: &Catalog) -> Result<Plan> {
+fn build(
+    desired: &Structure,
+    catalog: &Catalog,
+    mode: ConversionMode,
+    count: &mut dyn FnMut(&str) -> Result<(i64, i64)>,
+) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut relations = Vec::new();
     let mut occupied = catalog.objects.clone();
@@ -305,12 +380,23 @@ fn build(desired: &Structure, catalog: &Catalog) -> Result<Plan> {
                 if pk != old.pk {
                     plan.blocked.push(format!("{table}: primary key differs"));
                 }
+                let used: BTreeSet<String> = old
+                    .columns
+                    .keys()
+                    .chain(t.columns.keys())
+                    .map(|n| n.to_lowercase())
+                    .collect();
                 for (n, node) in &t.columns {
                     let c = &node.attributes;
                     if let Some(a) = old.columns.get(n) {
-                        if !matches_column(c, a, pk.contains(n))? {
-                            plan.blocked
-                                .push(format!("{table}.{}: column definition differs", quote(n)));
+                        if matches_column(c, a, pk.contains(n))? {
+                            continue;
+                        }
+                        match conversion((schema, name, n), c, a, pk.contains(n))? {
+                            Some(conv) => convert(&mut plan, conv, a.required, &used, mode, count)?,
+                            None => plan
+                                .blocked
+                                .push(format!("{table}.{}: column definition differs", quote(n))),
                         }
                     } else if old.populated
                         && c.required()?
@@ -390,32 +476,53 @@ fn setup(db: &mut impl GenericClient) -> Result<()> {
     Ok(())
 }
 
+/// Return the lost value count and the NULL count of a conversion probe.
+fn counter(db: &mut impl GenericClient) -> impl FnMut(&str) -> Result<(i64, i64)> + '_ {
+    move |sql| {
+        let row = db.query_one(sql, &[])?;
+        Ok((row.get(0), row.get(1)))
+    }
+}
+
 /// Compare the managed catalog in one read-only snapshot.
 pub fn plan(db: &mut Client, desired: &Structure) -> Result<Plan> {
+    plan_with_mode(db, desired, ConversionMode::Strict)
+}
+
+/// As [`plan`], with the handling of lost values that `mode` selects.
+pub fn plan_with_mode(db: &mut Client, desired: &Structure, mode: ConversionMode) -> Result<Plan> {
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()?;
     setup(&mut tx)?;
-    let p = build(desired, &read_catalog(&mut tx, desired)?)?;
+    let catalog = read_catalog(&mut tx, desired)?;
+    let p = build(desired, &catalog, mode, &mut counter(&mut tx))?;
     tx.commit()?;
     Ok(p)
 }
 
 /// Apply the complete DDL unit and verify convergence before committing.
 pub fn apply(db: &mut Client, desired: &Structure) -> Result<Plan> {
+    apply_with_mode(db, desired, ConversionMode::Strict)
+}
+
+/// As [`apply`], with the handling of lost values that `mode` selects.
+pub fn apply_with_mode(db: &mut Client, desired: &Structure, mode: ConversionMode) -> Result<Plan> {
     let mut tx = db.transaction()?;
     setup(&mut tx)?;
     tx.query_one("SELECT pg_advisory_xact_lock(1909237021,1)", &[])?;
-    let p = build(desired, &read_catalog(&mut tx, desired)?)?;
+    let catalog = read_catalog(&mut tx, desired)?;
+    let p = build(desired, &catalog, mode, &mut counter(&mut tx))?;
     if !p.blocked.is_empty() {
         return invalid(p.blocked.join("\n"));
     }
     for sql in &p.statements {
         tx.execute(sql, &[])?;
     }
-    if !build(desired, &read_catalog(&mut tx, desired)?)?.aligned() {
+    let catalog = read_catalog(&mut tx, desired)?;
+    if !build(desired, &catalog, mode, &mut counter(&mut tx))?.aligned() {
         return invalid("PostgreSQL schema did not converge");
     }
     tx.commit()?;
@@ -423,7 +530,12 @@ pub fn apply(db: &mut Client, desired: &Structure) -> Result<Plan> {
 }
 
 /// CLI entry point. Database creation uses the maintenance database outside target DDL.
-pub fn migrate_target(config: &Config, desired: &Structure, execute: bool) -> Result<Plan> {
+pub fn migrate_target(
+    config: &Config,
+    desired: &Structure,
+    execute: bool,
+    mode: ConversionMode,
+) -> Result<Plan> {
     desired.schemas(Dialect::Postgres)?;
     let name = config.get_dbname().ok_or_else(|| {
         crate::Error::Invalid("expected an explicit dbname in the PostgreSQL connection".into())
@@ -434,9 +546,9 @@ pub fn migrate_target(config: &Config, desired: &Structure, execute: bool) -> Re
     match config.connect(NoTls) {
         Ok(mut db) => {
             if execute {
-                apply(&mut db, desired)
+                apply_with_mode(&mut db, desired, mode)
             } else {
-                plan(&mut db, desired)
+                plan_with_mode(&mut db, desired, mode)
             }
         }
         Err(e) if e.code() == Some(&postgres::error::SqlState::INVALID_CATALOG_NAME) => {
@@ -446,7 +558,10 @@ pub fn migrate_target(config: &Config, desired: &Structure, execute: bool) -> Re
             let mut maintenance = manager.connect(NoTls)?;
             let mut empty = Catalog::default();
             empty.schemas.insert("public".into());
-            let mut preview = build(desired, &empty)?;
+            // A new database has no column to convert.
+            let mut preview = build(desired, &empty, mode, &mut |_| {
+                invalid("a new database has no column to convert")
+            })?;
             preview.statements.insert(0, create.clone());
             if !execute {
                 return Ok(preview);
@@ -459,7 +574,7 @@ pub fn migrate_target(config: &Config, desired: &Structure, execute: bool) -> Re
                 Err(e) if e.code() == Some(&postgres::error::SqlState::DUPLICATE_DATABASE) => false,
                 Err(e) => return Err(e.into()),
             };
-            let mut p = apply(&mut config.connect(NoTls)?, desired)?;
+            let mut p = apply_with_mode(&mut config.connect(NoTls)?, desired, mode)?;
             if created {
                 p.statements.insert(0, create);
             }

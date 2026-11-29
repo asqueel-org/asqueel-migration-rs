@@ -29,9 +29,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let json = fs::read_to_string(model)?;
     if pg {
-        if mode != ConversionMode::Strict {
-            return Err("--force and --backup are currently supported only for SQLite".into());
-        }
         let execute = match operation.as_str() {
             "apply" => true,
             "plan" => false,
@@ -41,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &database.parse()?,
             &Structure::from_postgres_json(&json)?,
             execute,
+            mode,
         )?;
         println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
