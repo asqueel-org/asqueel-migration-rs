@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 indexmap = { version = "2", features = ["serde"] }
+md-5 = "0.11"
 postgres = "0.19"
 rusqlite = "0.32.1"
 serde = { version = "1", features = ["derive"] }

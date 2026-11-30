@@ -54,6 +54,16 @@ Se almeno un valore è incompatibile, SQLite conserva tutti i valori originari d
 
 Con `--force` in Rust (`ConversionMode::Force`), `force=True` in Python o `{force: true}` in JavaScript, la conversione procede anche con valori incompatibili. Ogni valore incompatibile diventa `NULL` e non viene creata nessuna colonna `nomecolonna_bck`. Un campo `NOT NULL` ferma la migrazione anche in questa modalità. `--backup` include `--force`.
 
+### Rimozioni
+
+Con `--allow-removals` in Rust (quarto argomento `allow_removals` di `plan_with_mode`, `apply_with_mode` e `pg::migrate_target`) o `allow_removals=True` in Python, il piano rimuove tabelle, colonne, indici e foreign key che il modello non dichiara. Senza l'opzione non rimuove niente. L'ordine segue il migratore Python 0.4.0: prima le foreign key, poi colonne e indici con i comandi della tabella, infine le tabelle. Una tabella rimossa cade dopo le tabelle rimosse che la referenziano. Nessun comando usa `CASCADE`. Le colonne `nomecolonna_bck` con il marcatore di backup restano. SQLite non può rimuovere una foreign key: registra `drop_constraint` in `blocked` e salta anche una tabella rimossa che una tabella mantenuta referenzia. [src/command_builder.rs](src/command_builder.rs) traduce `removed_table`, `plan_table_removals`, `removed_column`, `removed_index` e `removed_relation` con gli stessi nomi.
+
+```sh
+python tests/removals.py
+```
+
+Lo script confronta Python e Rust su SQLite e su un cluster PostgreSQL temporaneo: comandi, cambi saltati, dati dopo l'applicazione e piano successivo.
+
 ### Verifica incrociata
 
 La fixture `customer_invoice.json` proviene da `asqueel/tests/cached_fetch/fixtures/reference_migration_sqlite.json`. Il test apre file temporanei condivisi fra gli eseguibili e usa i migratori Python e JavaScript originali. Richiede un ambiente Python con il checkout modificato di `asqueel-migration` basato su 0.3.5, Node con `node:sqlite` e un checkout di `asqueel-js` con le dipendenze installate. Impostare `ASQUEEL_JS` se il checkout si trova fuori dalla directory sorella.

@@ -20,6 +20,7 @@ name = "asqueel-migration-rs"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "md-5",
  "postgres",
  "rusqlite",
  "serde",
