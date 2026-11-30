@@ -12,14 +12,17 @@ the data after the step must be equal.
 import copy
 import json
 import shutil
+import socket
 import sqlite3
 import subprocess
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
 import psycopg
+import pymysql
 from psycopg import sql
 
 from asqueel_migration import JsonStructureProducer, apply_migration, database_for, plan_migration
@@ -187,6 +190,90 @@ class Duckdb:
             rows = {name: [tuple(map(str, row)) for row in db.execute(f'SELECT * FROM alfa."{name}" ORDER BY 1').fetchall()]
                     for name, _ in tables}
         return columns, constraints, indexes, tables, sequences, rows
+
+
+@contextmanager
+def mysql_server():
+    """Start a disposable mysql:8 container on a free local port."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    password = "parity"
+    container = subprocess.run(["docker", "run", "-d", "--rm", "-e", f"MYSQL_ROOT_PASSWORD={password}",
+                                "-p", f"127.0.0.1:{port}:3306", "mysql:8"],
+                               check=True, capture_output=True, text=True).stdout.strip()
+    conf = {"host": "127.0.0.1", "port": port, "user": "root", "password": password}
+    try:
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                pymysql.connect(**conf).close()
+                break
+            except pymysql.err.MySQLError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(2)
+        yield container, conf
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+
+
+class Mysql:
+    name = "mysql"
+    schemas = ["alfa"]
+    databases = ("work", "alfa")
+
+    def __init__(self, container, conf):
+        self.container = container
+        self.conf = conf
+        self.copy = None
+
+    def connection(self):
+        return {**self.conf, "dbname": "work"}
+
+    def client(self, *args, stdin=None):
+        return subprocess.run(["docker", "exec", "-i", self.container, *args, "-uroot", f"-p{self.conf['password']}"],
+                              input=stdin, capture_output=True, text=True, check=True).stdout
+
+    def existing(self):
+        with pymysql.connect(**self.conf) as db, db.cursor() as cursor:
+            cursor.execute("SHOW DATABASES")
+            return [name for (name,) in cursor.fetchall() if name in self.databases]
+
+    def save(self):
+        names = self.existing()
+        self.copy = self.client("mysqldump", "--routines", "--databases", *names) if names else ""
+
+    def reset(self):
+        with pymysql.connect(**self.conf, autocommit=True) as db, db.cursor() as cursor:
+            cursor.execute("SET FOREIGN_KEY_CHECKS = 0")
+            for name in self.databases:
+                cursor.execute(f"DROP DATABASE IF EXISTS `{name}`")
+
+    def restore(self):
+        self.reset()
+        if self.copy:
+            self.client("mysql", stdin=self.copy)
+
+    def execute(self, *statements):
+        with pymysql.connect(**self.conf, autocommit=True) as db, db.cursor() as cursor:
+            for statement in statements:
+                cursor.execute(statement)
+
+    def dump(self):
+        names = self.existing()
+        if not names:
+            return None
+        with pymysql.connect(**self.conf) as db, db.cursor() as cursor:
+            result = {}
+            for name in names:
+                cursor.execute(f"SHOW TABLES FROM `{name}`")
+                for (table,) in cursor.fetchall():
+                    cursor.execute(f"SHOW CREATE TABLE `{name}`.`{table}`")
+                    create = cursor.fetchone()[1]
+                    cursor.execute(f"SELECT * FROM `{name}`.`{table}` ORDER BY 1")
+                    result[f"{name}.{table}"] = (create, [tuple(map(str, row)) for row in cursor.fetchall()])
+        return result
 
 
 class Postgres:
@@ -426,6 +513,59 @@ def _qty_real():
     return structure
 
 
+def mysql_model(loose_dtype="T", qty_index=True, relations=True, line=True, extra=()):
+    event = {"name": "event", "pkey": "id", "columns": [
+        {"name": "id", "dtype": "L", "notnull": True},
+        {"name": "name", "dtype": "A", "size": ":40", "unique": True},
+        {"name": "price", "dtype": "N", "size": "10,2"},
+        {"name": "day", "dtype": "D"},
+        {"name": "moment", "dtype": "DH"},
+        {"name": "active", "dtype": "B"},
+        {"name": "ratio", "dtype": "R"},
+    ]}
+    line_table = {"name": "line", "pkey": "id", "columns": [
+        {"name": "id", "dtype": "serial"},
+        {"name": "event_id", "dtype": "L"},
+        {"name": "qty", "dtype": "N"},
+    ], "relations": [
+        {"columns": ["event_id"], "related_schema": "alfa", "related_table": "event",
+         "related_columns": ["id"], "on_delete": "CASCADE"},
+    ] if relations else [], "indexes": [{"name": "line_qty", "columns": ["qty"]}] if qty_index else []}
+    loose = {"name": "loose", "pkey": "id", "columns": [
+        {"name": "id", "dtype": "I", "notnull": True},
+        {"name": "value", "dtype": loose_dtype},
+        *extra,
+    ]}
+    tables = [event, line_table, loose] if line else [event, loose]
+    return JsonStructureProducer({"db": "work", "schemas": [{"name": "alfa", "tables": tables}]}).get_json_struct()
+
+
+def mysql_steps(backend):
+    backend.reset()
+    initial = mysql_model()
+    twin(backend, "create on a missing database", "plan", initial)
+    twin(backend, "create on a missing database", "apply", initial)
+    backend.execute("INSERT INTO alfa.event(id, name, price, active) VALUES (1, 'a', 9.5, 1)",
+                    "INSERT INTO alfa.line(event_id, qty) VALUES (1, 2)",
+                    "INSERT INTO alfa.loose(id, value) VALUES (1, '42'), (2, NULL), (3, '0042')")
+    twin(backend, "aligned", "plan", initial)
+    # MySQL refuses a DEFAULT on a text column (error 1101): both engines fail.
+    twin(backend, "add a text column with a default", "apply", mysql_model(extra=[
+        {"name": "status", "dtype": "T", "notnull": True, "sqldefault": "'active'"}]))
+    twin(backend, "add varchar columns", "apply", mysql_model(extra=[
+        {"name": "note", "dtype": "A", "size": ":20"},
+        {"name": "status", "dtype": "A", "size": ":10", "notnull": True, "sqldefault": "'active'"}]))
+    for mode in ({}, {"force": True}, {"backup": True}):
+        label = "T -> I with a lost value " + (next(iter(mode)) if mode else "strict")
+        twin(backend, label, "plan", mysql_model("I"), **mode)
+    twin(backend, "T -> I backup", "apply", mysql_model("I"), backup=True)
+    twin(backend, "T -> I backup, next plan", "plan", mysql_model("I"))
+    twin(backend, "removed index", "apply", mysql_model("I", qty_index=False), allow_removals=True)
+    twin(backend, "removed foreign key", "apply", mysql_model("I", qty_index=False, relations=False),
+         allow_removals=True)
+    twin(backend, "removed table", "apply", mysql_model("I", line=False), allow_removals=True)
+
+
 def main():
     with TemporaryDirectory(prefix="asqpp-", dir="/tmp") as tmp:
         root = Path(tmp)
@@ -441,6 +581,8 @@ def main():
             removals(Postgres(server, "alfa"), "removals_postgres.json", "alfa")
             postgres.schemas = ["billing", "people"]
             sequences(postgres)
+        with mysql_server() as (container, conf):
+            mysql_steps(Mysql(container, conf))
     print("Python and Rust agree on every step.")
 
 
