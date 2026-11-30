@@ -19,13 +19,33 @@
 //!    `<column>_bck` keeps the original value.
 //! 6. Check the row count, the count of lost values and the backup copies.
 //! 7. Restore `sqlite_sequence`, the indexes and the triggers.
-use crate::model::quote as quote_identifier;
-use crate::Result;
+use crate::database::Database;
+use crate::exceptions::Result;
+use crate::sql::quote_identifier;
 use indexmap::IndexMap;
-use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const BACKUP_DEFAULT: &str = "NULL /* asqueel:conversion-backup */";
+/// Python `AFFINITIES`: the SQLite affinity of each convertible dtype.
+pub const AFFINITIES: &[(&str, &str)] = &[
+    ("I", "INTEGER"),
+    ("L", "INTEGER"),
+    ("R", "REAL"),
+    ("N", "NUMERIC"),
+    ("T", "TEXT"),
+    ("A", "TEXT"),
+    ("C", "TEXT"),
+];
+
+/// Python `AFFINITIES.get(dtype)`.
+pub fn affinity(dtype: &str) -> Option<&'static str> {
+    AFFINITIES
+        .iter()
+        .find(|(code, _)| *code == dtype)
+        .map(|(_, affinity)| *affinity)
+}
+
+pub const BACKUP_DEFAULT: &str = "NULL /* asqueel:conversion-backup */";
 
 const VERIFY_TABLE: &str = "\"__asq_verify\"";
 
@@ -47,10 +67,21 @@ const SPACES: &[char] = &[' ', '\t', '\r', '\n'];
 
 /// Python `columns` item: one converted column with `name`, the new declared
 /// `type` and the target `affinity`.
-pub(crate) struct Column<'a> {
+pub struct Column<'a> {
     pub name: &'a str,
-    pub r#type: String,
-    pub affinity: &'static str,
+    pub r#type: &'a str,
+    pub affinity: &'a str,
+}
+
+impl<'a> Column<'a> {
+    /// Read the Python dict `{'name': ..., 'type': ..., 'affinity': ...}`.
+    pub fn from_value(value: &'a Value) -> Self {
+        Column {
+            name: value["name"].as_str().unwrap_or_default(),
+            r#type: value["type"].as_str().unwrap_or_default(),
+            affinity: value["affinity"].as_str().unwrap_or_default(),
+        }
+    }
 }
 
 /// Return the SQL condition: `value` converts to `affinity` and back unchanged.
@@ -142,7 +173,7 @@ fn sql_literal(text: &str) -> String {
 
 /// Python `conversion_plan` result: the rebuild statements, the lost-value
 /// count per column and a blocking reason.
-pub(crate) type ConversionPlan = (Vec<String>, IndexMap<String, i64>, Option<String>);
+pub type ConversionPlan = (Vec<String>, IndexMap<String, i64>, Option<String>);
 
 /// Return the rebuild statements, the lost-value count per column and a blocking reason.
 ///
@@ -150,56 +181,66 @@ pub(crate) type ConversionPlan = (Vec<String>, IndexMap<String, i64>, Option<Str
 /// `type` and the target `affinity`. Without force or backup, a lost value
 /// blocks the plan. With force, each lost value becomes NULL. With backup,
 /// each column with lost values also keeps its original values in `<column>_bck`.
-pub(crate) fn conversion_plan(
-    db: &Connection,
+pub fn conversion_plan(
+    db: &mut dyn Database,
     schema: &str,
     table: &str,
     columns: &[Column],
-    desired_names: &[&String],
+    desired_names: &[String],
     force: bool,
     backup: bool,
 ) -> Result<ConversionPlan> {
     let q_schema = quote_identifier(schema);
     let dest = format!("{q_schema}.{}", quote_identifier(table));
     let catalog = format!("{q_schema}.sqlite_schema");
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let integer = |value: &Value| value.as_i64().unwrap_or_default();
     // (name, type, notnull, pk, hidden)
     let info: Vec<(String, String, bool, i64, i64)> = db
-        .prepare(
+        .execute(
             "SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?, ?) ORDER BY cid",
+            &[Value::from(table), Value::from(schema)],
         )?
-        .query_map(params![table, schema], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        .iter()
+        .map(|r| {
+            (
+                text(&r[0]),
+                text(&r[1]),
+                integer(&r[2]) != 0,
+                integer(&r[3]),
+                integer(&r[4]),
+            )
+        })
+        .collect();
     // (name, type, sql)
     let objects: Vec<(String, String, String)> = db
-        .prepare(&format!(
-            "SELECT name, type, sql FROM {catalog} WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY rowid"
-        ))?
-        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+        .execute(
+            &format!("SELECT name, type, sql FROM {catalog} WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY rowid"),
+            &[Value::from(table)],
+        )?
+        .iter()
+        .map(|r| (text(&r[0]), text(&r[1]), text(&r[2])))
+        .collect();
     let table_list: Option<(String, bool)> = db
-        .query_row(
+        .execute(
             "SELECT type, wr FROM pragma_table_list WHERE schema = ? AND name = ?",
-            [schema, table],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+            &[Value::from(schema), Value::from(table)],
+        )?
+        .first()
+        .map(|r| (text(&r[0]), integer(&r[1]) != 0));
     let temp_trigger: Option<i64> = db
-        .query_row(
+        .execute(
             "SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE",
-            [table],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let has_sequence = db
-        .query_row(
+            &[Value::from(table)],
+        )?
+        .first()
+        .map(|r| integer(&r[0]));
+    let has_sequence = !db
+        .execute(
             &format!("SELECT 1 FROM {catalog} WHERE name = 'sqlite_sequence'"),
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some();
+            &[],
+        )?
+        .is_empty();
 
     let by_name: BTreeMap<&str, &(String, String, bool, i64, i64)> =
         info.iter().map(|row| (row.0.as_str(), row)).collect();
@@ -256,19 +297,22 @@ pub(crate) fn conversion_plan(
         let name = column.name;
         let condition = exact_condition(&q[name], affinity[name]);
         if force || backup {
-            let count: i64 = db.query_row(
-                &format!("SELECT count(*) FROM {dest} WHERE NOT {condition}"),
-                [],
-                |r| r.get(0),
-            )?;
+            let count = integer(
+                &db.execute(
+                    &format!("SELECT count(*) FROM {dest} WHERE NOT {condition}"),
+                    &[],
+                )?[0][0],
+            );
             if count != 0 {
                 losses.insert(name.to_owned(), count);
             }
-        } else if db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {dest} WHERE NOT {condition})"),
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
+        } else if integer(
+            &db.execute(
+                &format!("SELECT EXISTS(SELECT 1 FROM {dest} WHERE NOT {condition})"),
+                &[],
+            )?[0][0],
+        ) != 0
+        {
             return Ok((
                 vec![],
                 IndexMap::new(),
@@ -312,7 +356,7 @@ pub(crate) fn conversion_plan(
         for column in columns {
             let name = column.name;
             let Some(mut replacement) =
-                retype_clause(clause, name, &by_name[name].1, &column.r#type)
+                retype_clause(clause, name, &by_name[name].1, column.r#type)
             else {
                 continue;
             };

@@ -1,380 +1,817 @@
-//! Port of the PostgreSQL type change handlers of `command_builder.py` in the
-//! Python migrator (reference: asqueel-migration 7d5a0ac): `changed_column`
-//! (`size` and `dtype` branches), `_handle_dtype_change`, `_apply_type_conversion`,
-//! `added_column`, `is_empty_column`, `record_skipped` and `add_post_command`.
-//! The other branches of `changed_column` have no Rust counterpart yet: the
-//! caller blocks those changes.
+//! Python `command_builder`: the `CommandBuilderMixin` methods of `SqlMigrator`.
 //!
-//! Removal handlers (reference: asqueel-migration v0.4.0, PR #41): `removals`,
-//! `removed_table`, `plan_table_removals`, `removed_column`,
-//! `backup_without_marker`, `removed_index`, `removed_relation`, with
-//! `unsupported`, `serial_sequence` and `tableSqlName`. PostgreSQL and SQLite
-//! both use them.
-use crate::model::{quote, Column, Node};
-use crate::pg::{column_definition, Catalog};
-use crate::pg_writer::{
-    column_sql_type, struct_add_column_sql, struct_alter_column_sql,
-    struct_alter_column_with_conversion_sql, type_conversions,
+//! Python `self.commands` is a `nested_defaultdict`: reading a missing key
+//! creates an empty dict. `python::getitem` and `python::getpath` give the
+//! same access, so the dicts appear in the same order as in Python.
+//! Python handlers receive `table_dict` and `columns_dict` objects; here they
+//! receive the schema and table names and reach the same dicts.
+
+use crate::exceptions::{Error, Result};
+use crate::migrator::SqlMigrator;
+use crate::python::{
+    get_bool, get_str, getitem, getpath, python_bool, python_eq, python_str, setdefault_list, text,
 };
-use crate::sqlite_conversion::BACKUP_DEFAULT;
-use crate::{invalid, Result};
-use indexmap::IndexMap;
-use postgres::Row;
-use std::collections::BTreeSet;
+use crate::sqlite_conversion::{affinity, BACKUP_DEFAULT};
+use crate::structures::{hashed_name, strings};
+use crate::writers::base_writer::type_conversion;
+use fancy_regex::Regex;
+use serde_json::{json, Map, Value};
 
-/// Marks a PostgreSQL backup column; automatic column removal keeps it.
-pub(crate) const BACKUP_COMMENT: &str = "asqueel:conversion-backup";
+pub const BACKUP_COMMENT: &str = "asqueel:conversion-backup";
 
-/// Python `PgAdapter.TYPE_COMPATIBILITY`.
-const TYPE_COMPATIBILITY: &[(&str, &str)] = &[("serial4", "I")];
+const TEXT_TYPES: [&str; 6] = ["T", "A", "C", "X", "Z", "P"];
 
-/// Python `TEXT_TYPES` of `_handle_dtype_change`.
-const TEXT_TYPES: &[&str] = &["T", "A", "C", "X", "Z", "P"];
-
-/// Python `item`: a column dictionary of the desired structure.
-pub(crate) struct Item<'a> {
-    pub schema_name: &'a str,
-    pub table_name: &'a str,
-    pub entity_name: &'a str,
-    pub attributes: &'a Column,
-    /// Python `self.ormStructure['root']['schemas'][schema]['tables'][table]['columns']`.
-    pub orm_columns: &'a IndexMap<String, Node<Column>>,
-    /// Python `item['_rebuilt']`.
-    pub rebuilt: bool,
-}
-
-/// Python `item['attributes']` of a node of `self.sqlStructure`: the keys
-/// that the type change and removal handlers read.
-#[derive(Clone, Default)]
-pub(crate) struct Attributes {
-    pub dtype: String,
-    pub size: Option<String>,
-    pub notnull: bool,
-    pub sqldefault: Option<String>,
-    pub comment: Option<String>,
-    pub index_name: Option<String>,
-    pub constraint_type: Option<String>,
-    pub constraint_name: Option<String>,
-    pub related_schema: Option<String>,
-    pub related_table: Option<String>,
-}
-
-/// Python `item` of a node of `self.sqlStructure`: a table, a column, an
-/// index or a relation.
-#[derive(Clone, Default)]
-pub(crate) struct SqlItem {
-    pub schema_name: String,
-    pub table_name: String,
-    pub entity_name: String,
-    pub attributes: Attributes,
-    /// Python `item['columns']` of a table.
-    pub columns: Vec<SqlItem>,
-    /// Python `item['relations']` of a table.
-    pub relations: Vec<SqlItem>,
-}
-
-/// Python `table_dict`: the commands of one table, in executor order.
-#[derive(Default)]
-pub(crate) struct TableDict {
-    pub pre_commands: Vec<String>,
-    /// Python `table_dict['columns'][name]['command']`.
-    pub columns: IndexMap<String, String>,
-    /// Python `table_dict['indexes'][name]['command']`.
-    pub indexes: IndexMap<String, String>,
-    pub post_commands: Vec<String>,
-}
-
-/// Python `self.commands['db']['removals']`.
-#[derive(Default)]
-pub(crate) struct Removals {
-    /// Python `removals['relations']`: dropped before every other command.
-    pub relations: Vec<String>,
-    /// Python `removals['tables']`: the removed tables, by (schema, table).
-    pub tables: IndexMap<(String, String), SqlItem>,
-    /// Python `removals['table_commands']`: dropped after every other command.
-    pub table_commands: Vec<String>,
-}
-
-/// Python `self.db.adapter`: the dialect methods that the handlers call.
-pub(crate) trait Adapter {
-    /// Python `adapter.capabilities` (`BaseWriter.CAPABILITIES`).
-    fn capabilities(&self) -> &'static [&'static str];
-
-    /// Python `adapter.adaptSqlName`.
-    fn adapt_sql_name(&self, name: &str) -> String {
-        quote(name)
+impl SqlMigrator<'_, '_> {
+    pub fn missing_handler_cb(&self) -> String {
+        "missing".to_string()
     }
 
-    /// Python `adapter.struct_drop_index_sql` (`BaseWriter.drop_index_sql`).
-    /// Rust statements carry no trailing semicolon.
-    fn struct_drop_index_sql(
-        &self,
-        schema_name: &str,
-        _table_name: &str,
-        index_name: &str,
-    ) -> String {
-        format!(
-            "DROP INDEX IF EXISTS {}.{}",
-            quote(schema_name),
-            quote(index_name)
-        )
+    pub fn record_skipped(&mut self, capability: &str, context: &str, action: &str) {
+        let warning = format!("unsupported '{capability}': {action} {context}");
+        let mut change = Map::new();
+        change.insert("capability".to_string(), Value::from(capability));
+        change.insert("context".to_string(), Value::from(context));
+        change.insert("warning".to_string(), Value::from(warning.clone()));
+        self.skipped.push(change);
+        self.warnings.push(warning);
     }
 
-    /// Python `adapter.struct_drop_constraint_sql`.
-    fn struct_drop_constraint_sql(
-        &self,
-        constraint_name: &str,
-        schema_name: &str,
-        table_name: &str,
-    ) -> Result<String>;
-
-    /// Python `adapter.foreign_key_index`: the index that the dialect created
-    /// for a foreign key, or None.
-    fn foreign_key_index(
-        &self,
-        _schema_name: &str,
-        _table_name: &str,
-        _constraint_name: &str,
-    ) -> Option<String> {
-        None
-    }
-
-    /// Python `adapter.writer.drop_serial_sequence_sql`. Only DuckDB declares
-    /// `serial_sequence`.
-    fn drop_serial_sequence_sql(
-        &self,
-        _schema_name: &str,
-        _table_name: &str,
-        _column_name: &str,
-    ) -> Result<String> {
-        invalid("this dialect does not implement drop_serial_sequence_sql")
-    }
-}
-
-/// Python `CommandBuilderMixin`: the state that the type change handlers use.
-pub(crate) struct CommandBuilder<'a> {
-    /// Python `self.db.adapter`.
-    pub adapter: &'a dyn Adapter,
-    pub force: bool,
-    pub backup: bool,
-    /// Python `self.skipped` warnings. Apply refuses a plan with skipped changes.
-    pub skipped: Vec<String>,
-    /// Python `self.sqlStructure`, as the type change handlers read it.
-    pub sql_structure: &'a Catalog,
-    /// Python `self.sqlStructure` tables, as the removal handlers read them.
-    pub sql_tables: &'a [SqlItem],
-    /// Python `self.commands['db']['removals']`.
-    pub removals: Removals,
-    /// Python `self.db.execute(sql).fetchone()`.
-    pub execute: &'a mut dyn FnMut(&str) -> Result<Row>,
-}
-
-impl CommandBuilder<'_> {
-    /// Python `record_skipped`.
-    fn record_skipped(&mut self, capability: &str, context: &str) {
-        let action = "skipped";
-        self.skipped
-            .push(format!("unsupported '{capability}': {action} {context}"));
-    }
-
-    /// Python `unsupported`: record a skipped change and return true if the
-    /// dialect lacks `capability`.
-    fn unsupported(&mut self, capability: &str, context: &str) -> bool {
-        if self.adapter.capabilities().contains(&capability) {
+    pub fn unsupported(&mut self, capability: &str, context: &str) -> bool {
+        if self.db.adapter_ref().capabilities().contains(&capability) {
             return false;
         }
-        self.record_skipped(capability, context);
+        self.record_skipped(capability, context, "skipped");
         true
     }
 
-    /// Python `add_post_command`.
-    fn add_post_command(table_dict: &mut TableDict, sql: String) {
-        table_dict.post_commands.push(sql);
+    fn has_capability(&self, capability: &str) -> bool {
+        self.db.adapter_ref().capabilities().contains(&capability)
     }
 
-    /// Python `added_column`.
-    pub fn added_column(item: &Item, table_dict: &mut TableDict) -> Result<()> {
-        let sql = struct_add_column_sql(&column_definition(item.entity_name, item.attributes)?);
-        table_dict.columns.insert(item.entity_name.to_owned(), sql);
-        Ok(())
+    pub fn schema_tables(&mut self, schema_name: &str) -> &mut Value {
+        getpath(
+            &mut self.commands,
+            &["db", "schemas", schema_name, "tables"],
+        )
     }
 
-    /// Python `is_empty_column`, with `PgReader.is_empty_column`.
-    fn is_empty_column(&mut self, item: &Item) -> Result<bool> {
-        let sql = format!(
-            "SELECT COUNT(*) = 0 AS is_empty FROM {}.{} WHERE {} IS NOT NULL",
-            quote(item.schema_name),
-            quote(item.table_name),
-            quote(item.entity_name)
-        );
-        Ok((self.execute)(&sql)?.get(0))
+    /// Python `self.schema_tables(schema_name)[table_name]`.
+    fn table_dict(&mut self, schema_name: &str, table_name: &str) -> &mut Value {
+        getitem(self.schema_tables(schema_name), table_name)
     }
 
-    /// Python `changed_column`, `size` and `dtype` branches.
-    pub fn changed_column(
-        &mut self,
-        item: &mut Item,
-        table_dict: &mut TableDict,
-        changed_attribute: &str,
-        oldvalue: Option<&str>,
-        newvalue: Option<&str>,
-    ) -> Result<()> {
-        // Python first checks self.unsupported('alter_column_type'): PostgreSQL has it.
-        let column_name = item.entity_name;
-        if changed_attribute == "size" && !item.rebuilt {
-            // A dtype change writes the new size too and can block the conversion.
-            let before = self.actual(item).dtype.clone();
-            let after = item.attributes.dtype.as_str();
-            if before == after || TYPE_COMPATIBILITY.contains(&(before.as_str(), after)) {
-                // PgWriter declares 'conversion_loss_rule'.
-                // A shorter length or a smaller scale can lose values too.
-                self.apply_type_conversion(item, table_dict, column_name, &before, after)?;
-            }
-        } else if changed_attribute == "dtype" {
-            let (Some(oldvalue), Some(newvalue)) = (oldvalue, newvalue) else {
-                return invalid("dtype change without dtype values");
-            };
-            self.handle_dtype_change(item, table_dict, column_name, oldvalue, newvalue)?;
+    pub fn added_db(&mut self, item: &Value) -> Result<()> {
+        let sql = self
+            .db
+            .adapter_ref()
+            .create_db_sql(&self.db.get_dbname(), "UNICODE")?;
+        *getpath(&mut self.commands, &["db", "command"]) = Value::from(sql);
+        for schema in item["schemas"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_schema(schema)?;
         }
         Ok(())
     }
 
-    /// Python `self.sqlStructure[...]['columns'][column]['attributes']`.
-    fn actual(&self, item: &Item) -> &Attributes {
-        &self.sql_structure.tables[&(item.schema_name.to_owned(), item.table_name.to_owned())]
-            .columns[item.entity_name]
-            .attributes
+    pub fn added_schema(&mut self, item: &Value) -> Result<()> {
+        let schema_name = text(&item["entity_name"]);
+        let sql = self.db.adapter_ref().create_schema_sql(&schema_name)?;
+        *getpath(
+            &mut self.commands,
+            &["db", "schemas", &schema_name, "command"],
+        ) = Value::from(sql);
+        for table in item["tables"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_table(table)?;
+        }
+        Ok(())
+    }
+
+    pub fn added_table(&mut self, item: &Value) -> Result<()> {
+        let sqltablename = self.table_sql_name(item);
+        let mut substatements = Vec::new();
+        if !python_bool(&item["columns"]) {
+            return Ok(());
+        }
+        for col in item["columns"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            substatements.push(self.column_sql(col)?.trim().to_string());
+        }
+        if python_bool(&item["attributes"]["pkeys"]) {
+            let adapter = self.db.adapter_ref();
+            let pkeys = text(&item["attributes"]["pkeys"]);
+            substatements.push(format!(
+                "PRIMARY KEY ({})",
+                pkeys
+                    .split(',')
+                    .map(|col| adapter.adapt_sql_name(col))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        for const_item in item["constraints"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            let constattr = &const_item["attributes"];
+            let columns = constattr
+                .get("columns")
+                .filter(|value| !value.is_null())
+                .map(strings);
+            let const_sql = self.db.adapter_ref().struct_constraint_sql(
+                &text(&const_item["entity_name"]),
+                &text(&constattr["constraint_type"]),
+                columns.as_deref(),
+                get_str(constattr, "check_clause"),
+            )?;
+            substatements.push(const_sql);
+        }
+        let inline_fks = self.has_capability("inline_foreign_keys");
+        if inline_fks {
+            for rel in item["relations"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .values()
+            {
+                substatements.push(self.foreign_key_sql(rel)?);
+            }
+        }
+        let joined_substatements = substatements.join(",\n ");
+        let sql = format!("CREATE TABLE {sqltablename}(\n {joined_substatements}\n);");
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema_name, &table_name), "command")
+            .clone_from(&Value::from(sql));
+        if get_bool(&item["attributes"], "comment") {
+            let sql = self.db.adapter_ref().struct_comment_on_table_sql(
+                &schema_name,
+                &table_name,
+                get_str(&item["attributes"], "comment"),
+            )?;
+            self.add_post_command(&schema_name, &table_name, sql);
+        }
+        for col in item["columns"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            if get_bool(&col["attributes"], "comment") {
+                let sql = self.db.adapter_ref().struct_comment_on_column_sql(
+                    &schema_name,
+                    &table_name,
+                    &text(&col["entity_name"]),
+                    get_str(&col["attributes"], "comment"),
+                )?;
+                self.add_post_command(&schema_name, &table_name, sql);
+            }
+        }
+        for index_item in item["indexes"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_index(index_item)?;
+        }
+        if !inline_fks {
+            for rel_item in item["relations"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+                .values()
+            {
+                self.added_relation(rel_item)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_post_command(&mut self, schema_name: &str, table_name: &str, sql: String) {
+        let table_dict = self.table_dict(schema_name, table_name);
+        setdefault_list(table_dict, "post_commands").push(Value::from(sql));
+    }
+
+    pub fn added_column(&mut self, item: &Value) -> Result<()> {
+        let column_sql = self.column_sql(item)?;
+        let sql = self.db.adapter_ref().struct_add_column_sql(&column_sql)?;
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let entity_name = text(&item["entity_name"]);
+        let columns_dict = getitem(self.table_dict(&schema_name, &table_name), "columns");
+        *getitem(getitem(columns_dict, &entity_name), "command") = Value::from(sql);
+        if get_bool(&item["attributes"], "comment") {
+            let sql = self.db.adapter_ref().struct_comment_on_column_sql(
+                &schema_name,
+                &table_name,
+                &entity_name,
+                get_str(&item["attributes"], "comment"),
+            )?;
+            self.add_post_command(&schema_name, &table_name, sql);
+        }
+        Ok(())
+    }
+
+    pub fn added_index(&mut self, item: &Value) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema_name, &table_name), "indexes");
+        let sql = self.create_index_sql(item)?;
+        let indexes_dict = getitem(self.table_dict(&schema_name, &table_name), "indexes");
+        *getitem(
+            getitem(indexes_dict, &text(&item["entity_name"])),
+            "command",
+        ) = Value::from(sql);
+        Ok(())
+    }
+
+    pub fn added_relation(&mut self, item: &Value) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        if self.has_capability("inline_foreign_keys")
+            && self.unsupported(
+                "add_constraint",
+                &format!("foreign key on {schema_name}.{table_name}"),
+            )
+        {
+            return Ok(());
+        }
+        getitem(self.table_dict(&schema_name, &table_name), "relations");
+        let sql = format!("ADD {}", self.foreign_key_sql(item)?);
+        let relations = getitem(self.table_dict(&schema_name, &table_name), "relations");
+        relations[text(&item["entity_name"])] = json!({"command": sql});
+        Ok(())
+    }
+
+    /// Python `foreignKeySql`.
+    pub fn foreign_key_sql(&self, item: &Value) -> Result<String> {
+        let relattr = &item["attributes"];
+        self.db.adapter_ref().struct_foreign_key_sql(
+            &text(&item["entity_name"]),
+            &strings(&relattr["columns"]),
+            &text(&relattr["related_table"]),
+            &text(&relattr["related_schema"]),
+            &strings(&relattr["related_columns"]),
+            get_str(relattr, "on_delete"),
+            get_str(relattr, "on_update"),
+            get_bool(relattr, "deferrable"),
+            get_bool(relattr, "initially_deferred"),
+        )
+    }
+
+    pub fn added_constraint(&mut self, item: &Value) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let attributes = &item["attributes"];
+        if self.unsupported(
+            "add_constraint",
+            &format!(
+                "constraint {} on {schema_name}.{table_name}",
+                python_str(&attributes["constraint_name"])
+            ),
+        ) {
+            return Ok(());
+        }
+        getitem(self.table_dict(&schema_name, &table_name), "constraints");
+        let columns = attributes
+            .get("columns")
+            .filter(|value| !value.is_null())
+            .map(strings);
+        let sql = self.db.adapter_ref().struct_constraint_sql(
+            &text(&attributes["constraint_name"]),
+            &text(&attributes["constraint_type"]),
+            columns.as_deref(),
+            get_str(attributes, "check_clause"),
+        )?;
+        let constraints_dict = getitem(self.table_dict(&schema_name, &table_name), "constraints");
+        constraints_dict[text(&item["entity_name"])] = json!({"command": format!("ADD {sql}")});
+        Ok(())
+    }
+
+    pub fn added_extension(&mut self, item: &Value) -> Result<()> {
+        let name = text(&item["entity_name"]);
+        let sql = self.db.adapter_ref().struct_create_extension_sql(&name)?;
+        *getpath(&mut self.commands, &["db", "extensions", &name, "command"]) = Value::from(sql);
+        Ok(())
+    }
+
+    pub fn changed_table(
+        &mut self,
+        item: &mut Value,
+        changed_attribute: &str,
+        _oldvalue: &Value,
+        newvalue: &Value,
+    ) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        if changed_attribute == "pkeys" {
+            let adapter = self.db.adapter_ref();
+            let drop_pk_sql = adapter.struct_drop_table_pkey_sql(&schema_name, &table_name)?;
+            let add_pk_sql = adapter.struct_add_table_pkey_sql(
+                &schema_name,
+                &table_name,
+                &python_str(newvalue),
+            )?;
+            *getitem(self.table_dict(&schema_name, &table_name), "command") =
+                Value::from(format!("{drop_pk_sql}\n{add_pk_sql}"));
+        } else if changed_attribute == "comment" {
+            let sql = self.db.adapter_ref().struct_comment_on_table_sql(
+                &schema_name,
+                &table_name,
+                newvalue.as_str(),
+            )?;
+            self.add_post_command(&schema_name, &table_name, sql);
+        }
+        Ok(())
+    }
+
+    pub fn is_empty_column(&mut self, item: &Value) -> Result<bool> {
+        self.db.adapter().struct_is_empty_column(
+            &text(&item["schema_name"]),
+            &text(&item["table_name"]),
+            &text(&item["column_name"]),
+        )
+    }
+
+    pub fn changed_column(
+        &mut self,
+        item: &mut Value,
+        changed_attribute: &str,
+        oldvalue: &Value,
+        newvalue: &Value,
+    ) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        if (changed_attribute == "size" || changed_attribute == "dtype")
+            && self.has_capability("lossless_column_conversion")
+        {
+            let column = text(&item["entity_name"]);
+            let actual =
+                &self.sql_structure["root"]["schemas"][&schema_name]["tables"][&table_name];
+            let before = text(&actual["columns"][&column]["attributes"]["dtype"]);
+            let after = text(&item["attributes"]["dtype"]);
+            let pkeys_text = get_str(&actual["attributes"], "pkeys")
+                .unwrap_or_default()
+                .to_string();
+            let pkeys: Vec<&str> = pkeys_text.split(',').collect();
+            if let (Some(_), Some(target)) = (affinity(&before), affinity(&after)) {
+                if !pkeys.contains(&column.as_str()) {
+                    let sql_type = self
+                        .db
+                        .adapter_ref()
+                        .column_sql_type(&after, get_str(&item["attributes"], "size"))?;
+                    let table_dict = self.table_dict(&schema_name, &table_name);
+                    let changes = crate::python::getitem_or(
+                        table_dict,
+                        "sqlite_conversions",
+                        Value::Object(Map::new()),
+                    );
+                    changes[&column] =
+                        json!({"name": column, "type": sql_type, "affinity": target});
+                    return Ok(());
+                }
+            }
+        }
+        if (changed_attribute == "size" || changed_attribute == "dtype")
+            && self.unsupported(
+                "alter_column_type",
+                &format!(
+                    "{changed_attribute} change on {schema_name}.{table_name}.{}",
+                    text(&item["entity_name"])
+                ),
+            )
+        {
+            return Ok(());
+        }
+        getitem(self.table_dict(&schema_name, &table_name), "columns");
+        let column_name = text(&item["entity_name"]);
+        if changed_attribute == "size" && !get_bool(item, "_rebuilt") {
+            let before = text(
+                &self.sql_structure["root"]["schemas"][&schema_name]["tables"][&table_name]
+                    ["columns"][&column_name]["attributes"]["dtype"],
+            );
+            let after = text(&item["attributes"]["dtype"]);
+            let compatible = self
+                .db
+                .adapter_ref()
+                .type_compatibility()
+                .contains(&(before.as_str(), after.as_str()));
+            if before == after || compatible {
+                if self.has_capability("conversion_loss_rule") {
+                    self.apply_type_conversion(item, &column_name, &before, &after)?;
+                } else if Self::size_widens(oldvalue, newvalue)? || self.is_empty_column(item)? {
+                    self.handle_size_change(item, &column_name)?;
+                } else {
+                    self.record_skipped(
+                        "alter_column_type",
+                        &format!(
+                            "{schema_name}.{table_name}.{column_name}: size {} -> {} on a populated column needs an explicit migration",
+                            python_str(oldvalue),
+                            python_str(newvalue)
+                        ),
+                        "skipped",
+                    );
+                }
+            }
+        } else if changed_attribute == "dtype" {
+            self.handle_dtype_change(item, &column_name, oldvalue, newvalue)?;
+        } else if changed_attribute == "notnull" {
+            let sql = if python_bool(newvalue) {
+                self.db
+                    .adapter_ref()
+                    .struct_add_not_null_sql(&column_name)?
+            } else {
+                self.db
+                    .adapter_ref()
+                    .struct_drop_not_null_sql(&column_name)?
+            };
+            self.set_column_command(&schema_name, &table_name, &column_name, sql);
+        } else if changed_attribute == "unique" {
+            if python_bool(newvalue) {
+                if self.unsupported(
+                    "add_constraint",
+                    &format!("unique on {schema_name}.{table_name}.{column_name}"),
+                ) {
+                    return Ok(());
+                }
+                self.add_column_unique_constraint(item)?;
+            } else {
+                if self.unsupported(
+                    "drop_constraint",
+                    &format!("unique removal on {schema_name}.{table_name}.{column_name}"),
+                ) {
+                    return Ok(());
+                }
+                self.drop_column_uniqueness(item)?;
+            }
+        } else if changed_attribute == "comment" {
+            let sql = self.db.adapter_ref().struct_comment_on_column_sql(
+                &schema_name,
+                &table_name,
+                &column_name,
+                newvalue.as_str(),
+            )?;
+            self.add_post_command(&schema_name, &table_name, sql);
+        } else if changed_attribute == "generated_expression" {
+            self.changed_generated_expression(item, oldvalue, newvalue)?;
+        }
+        Ok(())
+    }
+
+    /// Python `columns_dict[column_name]['command'] = sql`.
+    fn set_column_command(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+        sql: String,
+    ) {
+        let columns_dict = getitem(self.table_dict(schema_name, table_name), "columns");
+        *getitem(getitem(columns_dict, column_name), "command") = Value::from(sql);
+    }
+
+    pub fn changed_generated_expression(
+        &mut self,
+        item: &Value,
+        oldvalue: &Value,
+        newvalue: &Value,
+    ) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let reader = self.db.adapter().reader();
+        if !reader.reads_generated_expressions() {
+            return Ok(());
+        }
+        if python_bool(oldvalue)
+            && python_bool(newvalue)
+            && reader.same_generated_expression(
+                &schema_name,
+                &table_name,
+                &text(newvalue),
+                &text(oldvalue),
+            )?
+        {
+            return Ok(());
+        }
+        self.record_skipped(
+            "alter_generated_expression",
+            &format!(
+                "{schema_name}.{table_name}.{}; explicit migration required",
+                text(&item["entity_name"])
+            ),
+            "skipped",
+        );
+        Ok(())
+    }
+
+    /// Python `dropColumnUniqueness`.
+    pub fn drop_column_uniqueness(&mut self, item: &Value) -> Result<()> {
+        let (schema, table) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let key = (schema.clone(), table.clone(), text(&item["entity_name"]));
+        let objects = self
+            .column_unique_objects
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        for (kind, name) in objects {
+            if kind == "constraint" {
+                let sql = self.db.adapter_ref().struct_drop_constraint_sql(&name)?;
+                let table_dict = self.table_dict(&schema, &table);
+                getitem(table_dict, "constraints")[format!("drop_{name}")] =
+                    json!({"command": sql});
+            } else {
+                let sql = self
+                    .db
+                    .adapter_ref()
+                    .struct_drop_index_sql(&schema, &table, &name)?;
+                let table_dict = self.table_dict(&schema, &table);
+                getitem(table_dict, "indexes")[format!("drop_{name}")] = json!({"command": sql});
+            }
+        }
+        Ok(())
+    }
+
+    /// Python `_size_widens`.
+    pub fn size_widens(oldsize: &Value, newsize: &Value) -> Result<bool> {
+        fn limits(size: &Value) -> Result<Option<Vec<i64>>> {
+            if size.is_null() || size.as_str() == Some("") {
+                return Ok(None);
+            }
+            let text = python_str(size);
+            let parse = |part: &str| {
+                part.trim().parse::<i64>().map_err(|_| {
+                    Error::ValueError(format!("invalid literal for int() with base 10: '{part}'"))
+                })
+            };
+            if text.contains(',') {
+                let parts: Vec<i64> = text.split(',').map(parse).collect::<Result<_>>()?;
+                let [precision, scale] = parts.as_slice() else {
+                    return Err(Error::ValueError(format!(
+                        "too many values to unpack: '{text}'"
+                    )));
+                };
+                return Ok(Some(vec![precision - scale, *scale]));
+            }
+            Ok(Some(vec![parse(
+                text.rsplit(':').next().unwrap_or_default(),
+            )?]))
+        }
+        let (before, after) = (limits(oldsize)?, limits(newsize)?);
+        let Some(after) = after else {
+            return Ok(true);
+        };
+        let Some(before) = before.filter(|before| before.len() == after.len()) else {
+            return Ok(false);
+        };
+        Ok(before.iter().zip(&after).all(|(old, new)| new >= old))
+    }
+
+    /// Python `_handle_size_change`.
+    fn handle_size_change(&mut self, item: &Value, column_name: &str) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let existing_command = {
+            let columns_dict = getitem(self.table_dict(&schema_name, &table_name), "columns");
+            get_str(getitem(columns_dict, column_name), "command")
+                .unwrap_or_default()
+                .to_string()
+        };
+        let new_sql_type = self.db.adapter_ref().column_sql_type(
+            &text(&item["attributes"]["dtype"]),
+            get_str(&item["attributes"], "size"),
+        )?;
+        let sql = if !existing_command.contains("USING") {
+            self.db
+                .adapter_ref()
+                .struct_alter_column_sql(column_name, &new_sql_type)?
+        } else {
+            let pattern = Regex::new(r"TYPE\s+\S+(\s+USING)").expect("valid pattern");
+            pattern
+                .replace_all(
+                    &existing_command,
+                    format!("TYPE {new_sql_type}${{1}}").as_str(),
+                )
+                .into_owned()
+        };
+        self.set_column_command(&schema_name, &table_name, column_name, sql);
+        Ok(())
     }
 
     /// Python `_handle_dtype_change`.
     fn handle_dtype_change(
         &mut self,
-        item: &mut Item,
-        table_dict: &mut TableDict,
+        item: &mut Value,
         column_name: &str,
-        oldvalue: &str,
-        newvalue: &str,
+        oldvalue: &Value,
+        newvalue: &Value,
     ) -> Result<()> {
-        if TYPE_COMPATIBILITY.contains(&(oldvalue, newvalue)) {
+        let (old, new) = (
+            oldvalue.as_str().unwrap_or_default(),
+            newvalue.as_str().unwrap_or_default(),
+        );
+        let adapter = self.db.adapter_ref();
+        if adapter.type_compatibility().contains(&(old, new)) {
             return Ok(());
         }
-        if oldvalue == "serial4" || newvalue == "serial4" {
-            return invalid(
-                "Changing to or from serial4 requires an explicit migration; \
-                 automatic conversion is not supported",
-            );
+        if old == "serial4" || new == "serial4" {
+            return Err(Error::SqlMigrationError(
+                "Changing to or from serial4 requires an explicit migration; automatic conversion is not supported"
+                    .to_string(),
+            ));
         }
-        // Generic rule: any type -> text is always possible
-        if TEXT_TYPES.contains(&newvalue) && !TEXT_TYPES.contains(&oldvalue) {
-            let new_sql_type =
-                column_sql_type(&item.attributes.dtype, item.attributes.size.as_deref())?;
-            let command = if oldvalue == "O" {
-                // Bytea requires special encoding
-                let conversion_expression = format!("encode({}, 'hex')", quote(column_name));
-                struct_alter_column_with_conversion_sql(
+        let conversion = type_conversion(adapter.type_conversions(), old, new);
+        let base_procedure = adapter.capabilities().contains(&"conversion_loss_rule")
+            && !adapter.writer().alter_using()
+            && conversion.is_some();
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        if TEXT_TYPES.contains(&new) && !TEXT_TYPES.contains(&old) && !base_procedure {
+            let new_sql_type = adapter.column_sql_type(
+                &text(&item["attributes"]["dtype"]),
+                get_str(&item["attributes"], "size"),
+            )?;
+            let sql = if old == "O" {
+                let conversion_expression =
+                    format!("encode({}, 'hex')", adapter.adapt_sql_name(column_name));
+                adapter.struct_alter_column_with_conversion_sql(
                     column_name,
                     &new_sql_type,
                     &conversion_expression,
-                )
+                )?
             } else {
-                // Simple conversion (PostgreSQL does implicit cast)
-                struct_alter_column_sql(column_name, &new_sql_type)
+                adapter.struct_alter_column_sql(column_name, &new_sql_type)?
             };
-            table_dict.columns.insert(column_name.to_owned(), command);
+            self.set_column_command(&schema_name, &table_name, column_name, sql);
             return Ok(());
         }
-        let conversion_key = (oldvalue, newvalue);
-        if type_conversions(conversion_key).is_some() {
-            self.apply_type_conversion(item, table_dict, column_name, oldvalue, newvalue)
+        if conversion.is_some() {
+            self.apply_type_conversion(item, column_name, old, new)?;
         } else if self.is_empty_column(item)? {
-            // Empty column: DROP + ADD (complete rebuild)
-            let entity_name = item.entity_name;
-            table_dict.columns.insert(
-                format!("rem_{entity_name}"),
-                format!("DROP COLUMN {}", quote(entity_name)),
+            let entity_name = text(&item["entity_name"]);
+            let sql = format!(
+                "DROP COLUMN {}",
+                self.db.adapter_ref().adapt_sql_name(&entity_name)
             );
-            Self::added_column(item, table_dict)?;
-            item.rebuilt = true;
-            Ok(())
+            let rem = format!("rem_{entity_name}");
+            self.set_column_command(&schema_name, &table_name, &rem, sql);
+            self.added_column(item)?;
+            item["_rebuilt"] = Value::Bool(true);
         } else {
-            invalid(format!(
-                "Incompatible data type change in a non-empty column. Column {}.{} {oldvalue} {newvalue}",
-                item.table_name, column_name
-            ))
+            self.record_skipped(
+                "alter_column_type",
+                &format!(
+                    "{schema_name}.{table_name}.{}: {} -> {} on a populated column needs an explicit migration",
+                    text(&item["entity_name"]),
+                    python_str(oldvalue),
+                    python_str(newvalue)
+                ),
+                "skipped",
+            );
         }
+        Ok(())
     }
 
-    /// Python `_apply_type_conversion`: a conversion of TYPE_CONVERSIONS, or a size-only change.
-    ///
-    /// Planning counts the lost values. A value is lost when the inverse
-    /// conversion does not give back the original value. Without lost
-    /// values the conversion runs in all modes. With lost values:
-    ///
-    /// - default mode: the change is skipped as `lossless_column_conversion`
-    ///   and apply refuses the plan;
-    /// - `force`: each lost value becomes NULL;
-    /// - `backup`: as `force`, and `<column>_bck` keeps the original values
-    ///   with the original type.
-    ///
-    /// A NOT NULL column or a used backup name blocks a lossy conversion.
-    /// Before commit, a check compares the lost values with the planned count.
+    /// Python `_apply_type_conversion`.
     fn apply_type_conversion(
         &mut self,
-        item: &Item,
-        table_dict: &mut TableDict,
+        item: &Value,
         column_name: &str,
         oldvalue: &str,
         newvalue: &str,
     ) -> Result<()> {
-        // A size-only change has no entry: it is a plain cast to the new type.
-        let conversion_def = type_conversions((oldvalue, newvalue)).flatten();
-        let schema_name = item.schema_name;
-        let table_name = item.table_name;
-        let full_table = format!("{}.{}", quote(schema_name), quote(table_name));
-        let column = quote(column_name);
-        let new_sql_type =
-            column_sql_type(&item.attributes.dtype, item.attributes.size.as_deref())?;
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
         let actual_table =
-            &self.sql_structure.tables[&(schema_name.to_owned(), table_name.to_owned())];
-        let actual = &actual_table.columns[column_name].attributes;
-        let old_sql_type = column_sql_type(&actual.dtype, actual.size.as_deref())?;
-        let converted = match conversion_def {
-            Some(conversion_def) => conversion_def.replace("{column_name}", &column),
-            None => format!("{column}::{new_sql_type}"),
+            self.sql_structure["root"]["schemas"][&schema_name]["tables"][&table_name].clone();
+        let actual = actual_table["columns"][column_name]["attributes"].clone();
+        let actual_size = actual.get("size").cloned().unwrap_or(Value::Null);
+        let new_size_value = item["attributes"]
+            .get("size")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let text_widening = oldvalue == newvalue
+            && ["A", "C", "T"].contains(&newvalue)
+            && Self::size_widens(&actual_size, &new_size_value)?;
+        let refusal = if text_widening {
+            None
+        } else {
+            self.db
+                .adapter()
+                .conversion_refusal(&schema_name, &table_name, column_name)?
         };
-        let exact = format!("({converted})::{old_sql_type} IS NOT DISTINCT FROM {column}");
-
-        let row = (self.execute)(&format!(
-            "SELECT count(*) FILTER (WHERE NOT ({exact})), \
-             count(*) FILTER (WHERE {column} IS NULL) FROM {full_table}"
-        ))?;
-        let (lost, nulls): (i64, i64) = (row.get(0), row.get(1));
-
-        if lost == 0 {
-            let command = match conversion_def {
-                Some(_) => {
-                    struct_alter_column_with_conversion_sql(column_name, &new_sql_type, &converted)
-                }
-                None => struct_alter_column_sql(column_name, &new_sql_type),
-            };
-            table_dict.columns.insert(column_name.to_owned(), command);
+        if let Some(refusal) = refusal.filter(|text| !text.is_empty()) {
+            self.record_skipped(
+                "alter_column_type",
+                &format!("{schema_name}.{table_name}.{column_name}: {refusal}"),
+                "skipped",
+            );
             return Ok(());
         }
-
+        let adapter = self.db.adapter_ref();
+        let conversion_def =
+            type_conversion(adapter.type_conversions(), oldvalue, newvalue).flatten();
+        let full_table = format!(
+            "{}.{}",
+            adapter.adapt_sql_name(&schema_name),
+            adapter.adapt_sql_name(&table_name)
+        );
+        let column = adapter.adapt_sql_name(column_name);
+        let new_dtype = text(&item["attributes"]["dtype"]);
+        let new_size = get_str(&item["attributes"], "size");
+        let new_sql_type = adapter.column_sql_type(&new_dtype, new_size)?;
+        let old_sql_type =
+            adapter.column_sql_type(&text(&actual["dtype"]), get_str(&actual, "size"))?;
+        let writer = adapter.writer();
+        let alter_using = writer.alter_using();
+        let (converted, exact) = if !alter_using {
+            let converted = writer.conversion_cast_sql(&column, &new_dtype, new_size)?;
+            let exact = writer.exact_conversion_sql(
+                &column,
+                &converted,
+                &text(&actual["dtype"]),
+                get_str(&actual, "size"),
+                &new_dtype,
+                new_size,
+            )?;
+            (converted, exact)
+        } else if let Some(conversion_def) = conversion_def {
+            let converted = crate::python::str_format(
+                conversion_def,
+                &[("column_name", &column), ("new_sql_type", &new_sql_type)],
+            );
+            let exact = format!("({converted})::{old_sql_type} IS NOT DISTINCT FROM {column}");
+            (converted, exact)
+        } else {
+            let converted = format!("{column}::{new_sql_type}");
+            let exact = format!("({converted})::{old_sql_type} IS NOT DISTINCT FROM {column}");
+            (converted, exact)
+        };
+        let rows = self.db.execute(
+            &format!(
+                "SELECT count(CASE WHEN NOT ({exact}) THEN 1 END), count(CASE WHEN {column} IS NULL THEN 1 END) FROM {full_table}"
+            ),
+            &[],
+        )?;
+        self.db.commit()?;
+        let row = rows.first().cloned().unwrap_or_default();
+        let lost = row.first().and_then(Value::as_i64).unwrap_or_default();
+        let nulls = row.get(1).and_then(Value::as_i64).unwrap_or_default();
+        let change_type = if alter_using {
+            None
+        } else {
+            Some(self.db.adapter_ref().writer().change_column_type_sql(
+                column_name,
+                &new_dtype,
+                new_size,
+                get_bool(&item["attributes"], "notnull"),
+                get_str(&item["attributes"], "sqldefault"),
+            )?)
+        };
+        if lost == 0 {
+            let sql = if !alter_using {
+                change_type.clone().unwrap_or_default()
+            } else if conversion_def.is_some() {
+                self.db
+                    .adapter_ref()
+                    .struct_alter_column_with_conversion_sql(
+                        column_name,
+                        &new_sql_type,
+                        &converted,
+                    )?
+            } else {
+                self.db
+                    .adapter_ref()
+                    .struct_alter_column_sql(column_name, &new_sql_type)?
+            };
+            self.set_column_command(&schema_name, &table_name, column_name, sql);
+            return Ok(());
+        }
         let context = format!("{schema_name}.{table_name} ({column_name})");
         let backup_column_name = format!("{column_name}_bck");
-        let used_names: BTreeSet<String> = actual_table
-            .columns
-            .keys()
-            .chain(item.orm_columns.keys())
+        let desired_columns = &self.orm_structure()["root"]["schemas"][&schema_name]["tables"]
+            [&table_name]["columns"];
+        let used_names: Vec<String> = actual_table["columns"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .chain(
+                desired_columns
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.keys()),
+            )
             .map(|name| name.to_lowercase())
             .collect();
-        let problem = if actual.notnull || item.attributes.required()? {
+        let problem = if get_bool(&actual, "notnull") || get_bool(&item["attributes"], "notnull") {
             Some(format!(
                 "{column_name}: NOT NULL prevents replacing incompatible values"
             ))
         } else if !self.force {
-            Some("conversion would lose values".to_owned())
+            Some("conversion would lose values".to_string())
         } else if self.backup && used_names.contains(&backup_column_name.to_lowercase()) {
             Some(format!("{column_name}: backup column name already in use"))
         } else {
@@ -384,281 +821,575 @@ impl CommandBuilder<'_> {
             self.record_skipped(
                 "lossless_column_conversion",
                 &format!("{context}: {problem}"),
+                "skipped",
             );
             return Ok(());
         }
-
-        let (check, expected) = if self.backup {
-            let backup = quote(&backup_column_name);
-            table_dict.pre_commands.extend([
-                format!("ALTER TABLE {full_table} ADD COLUMN {backup} {old_sql_type}"),
-                format!("UPDATE {full_table} SET {backup} = {column}"),
-                format!("COMMENT ON COLUMN {full_table}.{backup} IS '{BACKUP_COMMENT}'"),
-            ]);
-            (
-                format!(
-                    "SELECT count(*) FROM {full_table} WHERE {backup} IS NOT NULL AND {column} IS NULL"
-                ),
-                lost,
-            )
+        let mut new_pre_commands = Vec::new();
+        let (check, expected);
+        if self.backup {
+            let adapter = self.db.adapter_ref();
+            let backup = adapter.adapt_sql_name(&backup_column_name);
+            new_pre_commands.push(format!(
+                "ALTER TABLE {full_table} {}",
+                adapter.struct_add_column_sql(&format!("{backup} {old_sql_type}"))?
+            ));
+            new_pre_commands.push(format!("UPDATE {full_table} SET {backup} = {column}"));
+            if adapter.capabilities().contains(&"comments") {
+                new_pre_commands.push(adapter.struct_comment_on_column_sql(
+                    &schema_name,
+                    &table_name,
+                    &backup_column_name,
+                    Some(BACKUP_COMMENT),
+                )?);
+            }
+            check = format!(
+                "SELECT count(*) FROM {full_table} WHERE {backup} IS NOT NULL AND {column} IS NULL"
+            );
+            expected = lost;
+            let conversion = if oldvalue != newvalue {
+                format!("{oldvalue} -> {newvalue}")
+            } else {
+                format!("{old_sql_type} -> {new_sql_type}")
+            };
+            self.planned_backups.insert(
+                format!("{schema_name}.{table_name}.{column_name}"),
+                json!({
+                    "conversion": conversion,
+                    "lost_values": lost,
+                    "backup_column": backup_column_name,
+                    "message": format!("{lost} value(s) preserved in {backup_column_name}"),
+                }),
+            );
         } else {
-            (
-                format!("SELECT count(*) FROM {full_table} WHERE {column} IS NULL"),
-                lost + nulls,
-            )
-        };
-        let message = format!("lost value count changed for {context}").replace('\'', "''");
-        Self::add_post_command(
-            table_dict,
-            format!(
-                "DO $asq$ BEGIN IF ({check}) <> {expected} THEN RAISE EXCEPTION '{message}'; \
-                 END IF; END $asq$"
-            ),
-        );
-        table_dict.columns.insert(
-            column_name.to_owned(),
-            struct_alter_column_with_conversion_sql(
+            check = format!("SELECT count(*) FROM {full_table} WHERE {column} IS NULL");
+            expected = lost + nulls;
+        }
+        let message = format!("lost value count changed for {context}");
+        let adapter = self.db.adapter_ref();
+        let writer = adapter.writer();
+        if !alter_using {
+            new_pre_commands.push(writer.count_check_sql(
+                &format!("SELECT count(*) FROM {full_table} WHERE NOT ({exact})"),
+                lost,
+                &message,
+            )?);
+            new_pre_commands.extend(writer.set_lost_values_null_sql(
+                &full_table,
+                &column,
+                &exact,
+            )?);
+            let atomic = adapter.supports_atomic_ddl();
+            let pre_commands =
+                setdefault_list(self.table_dict(&schema_name, &table_name), "pre_commands");
+            pre_commands.extend(new_pre_commands.into_iter().map(Value::from));
+            self.set_column_command(
+                &schema_name,
+                &table_name,
                 column_name,
-                &new_sql_type,
-                &format!("CASE WHEN {exact} THEN {converted} END"),
-            ),
-        );
+                change_type.unwrap_or_default(),
+            );
+            if !atomic {
+                self.warnings.push(format!(
+                    "{context}: this dialect commits each DDL statement. The lost value check runs before any value changes; a failure after it is not rolled back"
+                ));
+            }
+            return Ok(());
+        }
+        let count_check = writer.count_check_sql(&check, expected, &message)?;
+        let sql = adapter.struct_alter_column_with_conversion_sql(
+            column_name,
+            &new_sql_type,
+            &format!("CASE WHEN {exact} THEN {converted} END"),
+        )?;
+        let pre_commands =
+            setdefault_list(self.table_dict(&schema_name, &table_name), "pre_commands");
+        pre_commands.extend(new_pre_commands.into_iter().map(Value::from));
+        self.add_post_command(&schema_name, &table_name, count_check);
+        self.set_column_command(&schema_name, &table_name, column_name, sql);
         Ok(())
     }
 
-    // -------------------------------------------------------------------
-    // REMOVED handlers: entity removal
-    // -------------------------------------------------------------------
-    // Removal handlers run only with `allow_removals`. Tables, columns,
-    // indexes and foreign keys are removed. Order of the removal statements:
-    //   1. foreign keys (`removals.relations`), before everything else;
-    //   2. columns and indexes, with the table commands;
-    //   3. tables (`removals.table_commands`), last.
-
-    /// Python `removals`: the removal commands of the database.
-    pub fn removals(&mut self) -> &mut Removals {
-        &mut self.removals
+    pub fn changed_index(
+        &mut self,
+        item: &mut Value,
+        changed_attribute: &str,
+        _oldvalue: &Value,
+        _newvalue: &Value,
+    ) -> Result<()> {
+        let (schema, table) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema, &table), "indexes");
+        let entity_name = text(&item["entity_name"]);
+        let previous = self.sql_structure["root"]["schemas"][&schema]["tables"][&table]["indexes"]
+            [&entity_name]
+            .clone();
+        let old_name = get_str(&previous["attributes"], "index_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entity_name)
+            .to_string();
+        let mut new_name = get_str(&item["attributes"], "index_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entity_name)
+            .to_string();
+        if self.ignore_constraint_name {
+            new_name = old_name.clone();
+            if changed_attribute == "index_name" {
+                return Ok(());
+            }
+        }
+        let without_name = |attributes: &Value| -> Value {
+            let mut map = attributes.as_object().cloned().unwrap_or_default();
+            map.shift_remove("index_name");
+            Value::Object(map)
+        };
+        let old_attrs = without_name(&previous["attributes"]);
+        let new_attrs = without_name(&item["attributes"]);
+        let mut sql = if python_eq(&old_attrs, &new_attrs) {
+            self.db
+                .adapter_ref()
+                .struct_rename_index_sql(&schema, &table, &old_name, &new_name)?
+        } else {
+            None
+        };
+        if sql.is_none() {
+            let mut replacement = item.clone();
+            replacement["attributes"]["index_name"] = Value::from(new_name);
+            sql = Some(format!(
+                "{}\n{}",
+                self.db
+                    .adapter_ref()
+                    .struct_drop_index_sql(&schema, &table, &old_name)?,
+                self.create_index_sql(&replacement)?
+            ));
+        }
+        let indexes_dict = getitem(self.table_dict(&schema, &table), "indexes");
+        *getitem(getitem(indexes_dict, &entity_name), "command") =
+            Value::from(sql.unwrap_or_default());
+        Ok(())
     }
 
-    /// Python `removed_table`: queue a removed table; `plan_table_removals`
-    /// orders the DROP TABLE commands.
-    pub fn removed_table(&mut self, item: &SqlItem) {
-        self.removals().tables.insert(
-            (item.schema_name.clone(), item.table_name.clone()),
+    pub fn changed_relation(
+        &mut self,
+        item: &mut Value,
+        changed_attribute: &str,
+        oldvalue: &Value,
+        newvalue: &Value,
+    ) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema_name, &table_name), "relations");
+        let entity_name = text(&item["entity_name"]);
+        if changed_attribute == "constraint_name" {
+            if self.ignore_constraint_name {
+                item["attributes"]["constraint_name"] = oldvalue.clone();
+            } else if !self.unsupported(
+                "drop_constraint",
+                &format!("foreign key rename on {schema_name}.{table_name}"),
+            ) {
+                let adapter = self.db.adapter_ref();
+                let sql = format!(
+                    "RENAME CONSTRAINT {} TO {};",
+                    adapter.adapt_sql_name(&text(oldvalue)),
+                    adapter.adapt_sql_name(&text(newvalue))
+                );
+                let relations_dict =
+                    getitem(self.table_dict(&schema_name, &table_name), "relations");
+                *getitem(
+                    getitem(relations_dict, &format!("rem_{entity_name}")),
+                    "command",
+                ) = Value::from(sql);
+            }
+            return Ok(());
+        }
+        if self.unsupported(
+            "drop_constraint",
+            &format!("foreign key rebuild on {schema_name}.{table_name} ({entity_name})"),
+        ) {
+            return Ok(());
+        }
+        let relattr = &item["attributes"];
+        let adapter = self.db.adapter_ref();
+        let add_sql = adapter.struct_foreign_key_sql(
+            &text(&relattr["constraint_name"]),
+            &strings(&relattr["columns"]),
+            &text(&relattr["related_table"]),
+            &text(&relattr["related_schema"]),
+            &strings(&relattr["related_columns"]),
+            get_str(relattr, "on_delete"),
+            get_str(relattr, "on_update"),
+            get_bool(relattr, "deferrable"),
+            get_bool(relattr, "initially_deferred"),
+        )?;
+        let drop_sql = adapter.struct_drop_constraint_sql(&text(&relattr["constraint_name"]))?;
+        let relations_dict = getitem(self.table_dict(&schema_name, &table_name), "relations");
+        *getitem(
+            getitem(relations_dict, &format!("rem_{entity_name}")),
+            "command",
+        ) = Value::from(drop_sql);
+        *getitem(
+            getitem(relations_dict, &format!("add_{entity_name}")),
+            "command",
+        ) = Value::from(format!("ADD {add_sql}"));
+        Ok(())
+    }
+
+    pub fn changed_constraint(
+        &mut self,
+        item: &mut Value,
+        changed_attribute: &str,
+        oldvalue: &Value,
+        newvalue: &Value,
+    ) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema_name, &table_name), "constraints");
+        let entity_name = text(&item["entity_name"]);
+        if changed_attribute == "constraint_name" {
+            if self.ignore_constraint_name {
+                item["attributes"]["constraint_name"] = oldvalue.clone();
+            } else if !self.unsupported(
+                "drop_constraint",
+                &format!("constraint rename on {schema_name}.{table_name}"),
+            ) {
+                let adapter = self.db.adapter_ref();
+                let sql = format!(
+                    "RENAME CONSTRAINT {} TO {};",
+                    adapter.adapt_sql_name(&text(oldvalue)),
+                    adapter.adapt_sql_name(&text(newvalue))
+                );
+                let constraints_dict =
+                    getitem(self.table_dict(&schema_name, &table_name), "constraints");
+                *getitem(
+                    getitem(constraints_dict, &format!("rem_{entity_name}")),
+                    "command",
+                ) = Value::from(sql);
+            }
+            return Ok(());
+        }
+        if self.unsupported(
+            "drop_constraint",
+            &format!("constraint rebuild on {schema_name}.{table_name} ({entity_name})"),
+        ) {
+            return Ok(());
+        }
+        let constraint_attr = &item["attributes"];
+        let adapter = self.db.adapter_ref();
+        let columns = constraint_attr
+            .get("columns")
+            .filter(|value| !value.is_null())
+            .map(strings);
+        let add_sql = adapter.struct_constraint_sql(
+            &text(&constraint_attr["constraint_name"]),
+            &text(&constraint_attr["constraint_type"]),
+            columns.as_deref(),
+            get_str(constraint_attr, "check_clause"),
+        )?;
+        let drop_sql = format!(
+            "DROP CONSTRAINT {}",
+            adapter.adapt_sql_name(&text(&constraint_attr["constraint_name"]))
+        );
+        let constraints_dict = getitem(self.table_dict(&schema_name, &table_name), "constraints");
+        *getitem(
+            getitem(constraints_dict, &format!("drop_{entity_name}")),
+            "command",
+        ) = Value::from(drop_sql);
+        *getitem(
+            getitem(constraints_dict, &format!("add_{entity_name}")),
+            "command",
+        ) = Value::from(format!("ADD {add_sql}"));
+        Ok(())
+    }
+
+    pub fn removals(&mut self) -> &mut Value {
+        getpath(&mut self.commands, &["db", "removals"])
+    }
+
+    pub fn removed_table(&mut self, item: &Value) {
+        self.removals();
+        self.removal_tables.insert(
+            (text(&item["schema_name"]), text(&item["table_name"])),
             item.clone(),
         );
     }
 
-    /// Python `plan_table_removals`: order the DROP TABLE commands of the
-    /// removed tables.
-    ///
-    /// A table is dropped after every removed table that references it.
-    /// When the dialect cannot drop a foreign key, a removed table that a
-    /// kept table references is skipped as `drop_constraint`.
     pub fn plan_table_removals(&mut self) -> Result<()> {
-        let mut pending = self.removals().tables.clone();
+        self.removals();
+        let mut pending = self.removal_tables.clone();
         if pending.is_empty() {
             return Ok(());
         }
-        let adapter = self.adapter;
-        if !adapter.capabilities().contains(&"drop_constraint") {
-            let sql_tables = self.sql_tables;
-            for table in sql_tables {
-                let (schema_name, table_name) = (&table.schema_name, &table.table_name);
-                if pending.contains_key(&(schema_name.clone(), table_name.clone())) {
-                    continue;
-                }
-                for relation in &table.relations {
-                    let target = related(relation);
-                    if pending.shift_remove(&target).is_some() {
-                        self.record_skipped(
-                            "drop_constraint",
-                            &format!(
-                                "table removal {}.{}: a foreign key of {schema_name}.{table_name} references it",
-                                target.0, target.1
-                            ),
+        let has_drop_constraint = self.has_capability("drop_constraint");
+        if !has_drop_constraint {
+            let schemas = self.sql_structure["root"]["schemas"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for (schema_name, schema) in &schemas {
+                let tables = schema
+                    .get("tables")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (table_name, table) in &tables {
+                    if pending.contains_key(&(schema_name.clone(), table_name.clone())) {
+                        continue;
+                    }
+                    let relations = table
+                        .get("relations")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for relation in relations.values() {
+                        let target = (
+                            text(&relation["attributes"]["related_schema"]),
+                            text(&relation["attributes"]["related_table"]),
                         );
+                        if pending.contains_key(&target) {
+                            pending.shift_remove(&target);
+                            self.record_skipped(
+                                "drop_constraint",
+                                &format!(
+                                    "table removal {}.{}: a foreign key of {schema_name}.{table_name} references it",
+                                    target.0, target.1
+                                ),
+                                "skipped",
+                            );
+                        }
                     }
                 }
             }
         }
+        setdefault_list(self.removals(), "table_commands");
+        let mut commands = Vec::new();
         while !pending.is_empty() {
-            let referenced: BTreeSet<(String, String)> = pending
-                .iter()
-                .flat_map(|(key, item)| {
-                    item.relations
-                        .iter()
-                        .map(related)
-                        .filter(move |target| target != key)
-                })
-                .collect();
+            let mut referenced = Vec::new();
+            for (key, item) in &pending {
+                let relations = item
+                    .get("relations")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for relation in relations.values() {
+                    let target = (
+                        text(&relation["attributes"]["related_schema"]),
+                        text(&relation["attributes"]["related_table"]),
+                    );
+                    if &target != key {
+                        referenced.push(target);
+                    }
+                }
+            }
             let mut ready: Vec<(String, String)> = pending
                 .keys()
-                .filter(|key| !referenced.contains(*key))
+                .filter(|key| !referenced.contains(key))
                 .cloned()
                 .collect();
             if ready.is_empty() {
-                // Removed tables that reference each other: drop their foreign keys first.
-                if adapter.capabilities().contains(&"drop_constraint") {
-                    let relations: Vec<SqlItem> = pending
-                        .values()
-                        .flat_map(|item| item.relations.iter().cloned())
-                        .collect();
-                    for relation in &relations {
-                        self.removed_relation(relation)?;
+                if has_drop_constraint {
+                    for item in pending.clone().values() {
+                        let relations = item
+                            .get("relations")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        for relation in relations.values() {
+                            self.removed_relation(relation)?;
+                        }
                     }
                 }
                 ready = pending.keys().cloned().collect();
             }
             for key in ready {
-                let Some(item) = pending.shift_remove(&key) else {
-                    continue;
-                };
-                let command = format!("DROP TABLE {}", self.table_sql_name(&item));
-                self.removals().table_commands.push(command);
-                for column in &item.columns {
+                let item = pending.shift_remove(&key).unwrap_or(Value::Null);
+                commands.push(format!("DROP TABLE {};", self.table_sql_name(&item)));
+                for column in item["columns"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    .values()
+                {
                     if self.serial_sequence(column) {
-                        let command = adapter.drop_serial_sequence_sql(
-                            &item.schema_name,
-                            &item.table_name,
-                            &column.entity_name,
+                        let sql = self.db.adapter_ref().writer().drop_serial_sequence_sql(
+                            &text(&item["schema_name"]),
+                            &text(&item["table_name"]),
+                            &text(&column["entity_name"]),
                         )?;
-                        self.removals().table_commands.push(command);
+                        commands.push(format!("{sql};"));
                     }
                 }
             }
         }
+        setdefault_list(self.removals(), "table_commands")
+            .extend(commands.into_iter().map(Value::from));
         Ok(())
     }
 
-    /// Python `removed_column`: the DROP COLUMN command of a removed column.
-    pub fn removed_column(&mut self, item: &SqlItem, table_dict: &mut TableDict) -> Result<()> {
-        if item.entity_name.ends_with("_bck")
-            && (item.attributes.sqldefault.as_deref() == Some(BACKUP_DEFAULT)
-                || item.attributes.comment.as_deref() == Some(BACKUP_COMMENT)
+    pub fn removed_column(&mut self, item: &Value) -> Result<()> {
+        let entity_name = text(&item["entity_name"]);
+        if entity_name.ends_with("_bck")
+            && (get_str(&item["attributes"], "sqldefault") == Some(BACKUP_DEFAULT)
+                || get_str(&item["attributes"], "comment") == Some(BACKUP_COMMENT)
                 || self.backup_without_marker(item))
         {
             return Ok(());
         }
-        let entity_name = &item.entity_name;
-        table_dict.columns.insert(
-            entity_name.clone(),
-            format!("DROP COLUMN {}", self.adapter.adapt_sql_name(entity_name)),
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let sql = format!(
+            "DROP COLUMN {}",
+            self.db.adapter_ref().adapt_sql_name(&entity_name)
         );
+        self.set_column_command(&schema_name, &table_name, &entity_name, sql);
         if self.serial_sequence(item) {
-            let sql = self.adapter.drop_serial_sequence_sql(
-                &item.schema_name,
-                &item.table_name,
-                entity_name,
+            let sql = self.db.adapter_ref().writer().drop_serial_sequence_sql(
+                &schema_name,
+                &table_name,
+                &entity_name,
             )?;
-            Self::add_post_command(table_dict, sql);
+            self.add_post_command(&schema_name, &table_name, sql);
         }
         Ok(())
     }
 
-    /// Python `backup_without_marker`: true for a `<column>_bck` column on a
-    /// dialect that stores no backup marker.
-    ///
-    /// MySQL and SQL Server store no column comment. A `_bck` column is kept
-    /// while the table has its original column.
-    fn backup_without_marker(&self, item: &SqlItem) -> bool {
-        let capabilities = self.adapter.capabilities();
-        if capabilities.contains(&"comments")
-            || capabilities.contains(&"lossless_column_conversion")
-        {
+    pub fn backup_without_marker(&self, item: &Value) -> bool {
+        if self.has_capability("comments") || self.has_capability("lossless_column_conversion") {
             return false;
         }
-        let original = item.entity_name.trim_end_matches("_bck");
-        self.sql_tables
-            .iter()
-            .find(|table| {
-                table.schema_name == item.schema_name && table.table_name == item.table_name
-            })
-            .is_some_and(|table| {
-                table
-                    .columns
-                    .iter()
-                    .any(|column| column.entity_name == original)
-            })
+        let table = &self.sql_structure["root"]["schemas"][text(&item["schema_name"])]["tables"]
+            [text(&item["table_name"])];
+        let entity_name = text(&item["entity_name"]);
+        let base = entity_name.strip_suffix("_bck").unwrap_or(&entity_name);
+        table["columns"].get(base).is_some()
     }
 
-    /// Python `removed_index`: the DROP INDEX command of a removed index.
-    ///
-    /// An index that belongs to a constraint is removed with the constraint.
-    pub fn removed_index(&self, item: &SqlItem, table_dict: &mut TableDict) {
-        if item.attributes.constraint_type.is_some() {
-            return;
+    pub fn removed_index(&mut self, item: &Value) -> Result<()> {
+        if get_bool(&item["attributes"], "constraint_type") {
+            return Ok(());
         }
-        let name = item
-            .attributes
-            .index_name
-            .as_deref()
-            .unwrap_or(&item.entity_name);
-        table_dict.indexes.insert(
-            item.entity_name.clone(),
-            self.adapter
-                .struct_drop_index_sql(&item.schema_name, &item.table_name, name),
-        );
+        let entity_name = text(&item["entity_name"]);
+        let name = get_str(&item["attributes"], "index_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entity_name)
+            .to_string();
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        getitem(self.table_dict(&schema_name, &table_name), "indexes");
+        let sql = self
+            .db
+            .adapter_ref()
+            .struct_drop_index_sql(&schema_name, &table_name, &name)?;
+        let indexes_dict = getitem(self.table_dict(&schema_name, &table_name), "indexes");
+        *getitem(getitem(indexes_dict, &entity_name), "command") = Value::from(sql);
+        Ok(())
     }
 
-    /// Python `removed_relation`: the DROP of a removed foreign key, or a
-    /// skipped `drop_constraint` change.
-    pub fn removed_relation(&mut self, item: &SqlItem) -> Result<()> {
-        let context = format!(
-            "foreign key removal on {}.{} ({})",
-            item.schema_name, item.table_name, item.entity_name
-        );
+    pub fn removed_relation(&mut self, item: &Value) -> Result<()> {
+        let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
+        let entity_name = text(&item["entity_name"]);
+        let context = format!("foreign key removal on {schema_name}.{table_name} ({entity_name})");
         if self.unsupported("drop_constraint", &context) {
             return Ok(());
         }
-        let adapter = self.adapter;
-        let (schema_name, table_name) = (&item.schema_name, &item.table_name);
-        let constraint_name = item
-            .attributes
-            .constraint_name
-            .as_deref()
-            .unwrap_or(&item.entity_name);
-        let drop_sql =
-            adapter.struct_drop_constraint_sql(constraint_name, schema_name, table_name)?;
-        let command = format!("ALTER TABLE {}\n {drop_sql}", self.table_sql_name(item));
-        self.removals().relations.push(command);
-        if let Some(index_name) =
-            adapter.foreign_key_index(schema_name, table_name, constraint_name)
-        {
-            let command = adapter.struct_drop_index_sql(schema_name, table_name, &index_name);
-            self.removals().relations.push(command);
+        let constraint_name = get_str(&item["attributes"], "constraint_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entity_name)
+            .to_string();
+        let drop_sql = self
+            .db
+            .adapter_ref()
+            .struct_drop_constraint_sql(&constraint_name)?;
+        let table_sql_name = self.table_sql_name(item);
+        setdefault_list(self.removals(), "relations").push(Value::from(format!(
+            "ALTER TABLE {table_sql_name}\n {drop_sql};"
+        )));
+        let index_name =
+            self.db
+                .adapter()
+                .foreign_key_index(&schema_name, &table_name, &constraint_name)?;
+        if let Some(index_name) = index_name.filter(|name| !name.is_empty()) {
+            let sql = self.db.adapter_ref().struct_drop_index_sql(
+                &schema_name,
+                &table_name,
+                &index_name,
+            )?;
+            setdefault_list(self.removals(), "relations").push(Value::from(sql));
         }
         Ok(())
     }
 
-    /// Python `serial_sequence`: true when the migration manages the sequence
-    /// of this `serial` column.
-    fn serial_sequence(&self, col: &SqlItem) -> bool {
-        col.attributes.dtype == "serial" && self.adapter.capabilities().contains(&"serial_sequence")
+    /// Python `addColumnUniqueConstraint`.
+    pub fn add_column_unique_constraint(&mut self, col: &Value) -> Result<()> {
+        let (schema_name, table_name) = (text(&col["schema_name"]), text(&col["table_name"]));
+        self.table_dict(&schema_name, &table_name);
+        let columns = vec![text(&col["entity_name"])];
+        let constraint_name = hashed_name(&schema_name, &table_name, &columns, "cst");
+        let sql = self.db.adapter_ref().struct_constraint_sql(
+            &constraint_name,
+            "UNIQUE",
+            Some(&columns),
+            None,
+        )?;
+        let constraints_dict = getitem(self.table_dict(&schema_name, &table_name), "constraints");
+        constraints_dict[&constraint_name] = json!({"command": format!("ADD {sql}")});
+        Ok(())
     }
 
-    /// Python `tableSqlName`: the qualified SQL name of a table.
-    pub fn table_sql_name(&self, item: &SqlItem) -> String {
-        format!(
-            "{}.{}",
-            self.adapter.adapt_sql_name(&item.schema_name),
-            self.adapter.adapt_sql_name(&item.table_name)
+    pub fn serial_sequence(&self, col: &Value) -> bool {
+        get_str(&col["attributes"], "dtype") == Some("serial")
+            && self.has_capability("serial_sequence")
+    }
+
+    /// Python `columnSql`.
+    pub fn column_sql(&mut self, col: &Value) -> Result<String> {
+        let colattr = &col["attributes"];
+        if get_bool(colattr, "unique") {
+            self.add_column_unique_constraint(col)?;
+        }
+        let mut default = get_str(colattr, "sqldefault").map(str::to_string);
+        if self.serial_sequence(col) {
+            let (schema_name, table_name) = (text(&col["schema_name"]), text(&col["table_name"]));
+            let entity_name = text(&col["entity_name"]);
+            let writer = self.db.adapter_ref().writer();
+            let sql = writer.create_serial_sequence_sql(&schema_name, &table_name, &entity_name)?;
+            default = Some(writer.serial_default(&schema_name, &table_name, &entity_name)?);
+            setdefault_list(self.table_dict(&schema_name, &table_name), "pre_commands")
+                .push(Value::from(sql));
+        }
+        self.db.adapter_ref().column_sql_definition(
+            &text(&col["entity_name"]),
+            &text(&colattr["dtype"]),
+            get_str(colattr, "size"),
+            get_bool(colattr, "notnull"),
+            default.as_deref(),
+            get_str(colattr, "extra_sql"),
+            get_str(colattr, "generated_expression"),
         )
     }
-}
 
-/// Python `(relation['attributes']['related_schema'], relation['attributes']['related_table'])`.
-fn related(relation: &SqlItem) -> (String, String) {
-    (
-        relation
-            .attributes
-            .related_schema
-            .clone()
-            .unwrap_or_default(),
-        relation
-            .attributes
-            .related_table
-            .clone()
-            .unwrap_or_default(),
-    )
+    /// Python `createIndexSql`.
+    pub fn create_index_sql(&self, index_item: &Value) -> Result<String> {
+        let empty = Value::Object(Map::new());
+        let attributes = index_item.get("attributes").unwrap_or(&empty);
+        let entity_name = text(&index_item["entity_name"]);
+        let index_name = get_str(attributes, "index_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entity_name);
+        self.db.adapter_ref().struct_create_index_sql(
+            &text(&index_item["schema_name"]),
+            &text(&index_item["table_name"]),
+            attributes.get("columns").unwrap_or(&Value::Null),
+            Some(index_name),
+            get_bool(attributes, "unique"),
+            get_str(attributes, "method"),
+            attributes.get("with_options").and_then(Value::as_object),
+            get_str(attributes, "tablespace"),
+            get_str(attributes, "where"),
+        )
+    }
+
+    /// Python `tableSqlName`.
+    pub fn table_sql_name(&self, item: &Value) -> String {
+        let adapter = self.db.adapter_ref();
+        format!(
+            "{}.{}",
+            adapter.adapt_sql_name(&text(&item["schema_name"])),
+            adapter.adapt_sql_name(&text(&item["table_name"]))
+        )
+    }
 }
