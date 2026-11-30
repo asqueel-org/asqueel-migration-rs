@@ -17,3 +17,6 @@ postgres = "0.19"
 rusqlite = "0.32.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls"] }
+tokio = { version = "1", features = ["rt", "net"] }
+tokio-util = { version = "0.7", features = ["compat"] }

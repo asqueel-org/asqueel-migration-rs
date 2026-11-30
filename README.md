@@ -12,8 +12,7 @@ The port is a translation, not a second design. Each Rust module translates the 
 | SQLite | `SqliteDatabase` | `adapters::SqliteDatabase` |
 | DuckDB | `DuckdbDatabase` | `adapters::DuckdbDatabase` |
 | MySQL | `MysqlDatabase` | `adapters::MysqlDatabase` |
-
-SQL Server follows in a separate change.
+| SQL Server | `MssqlDatabase` | `adapters::MssqlDatabase` |
 
 ### DuckDB
 
@@ -24,6 +23,10 @@ Python `duckdb.connect(path)` returns a connection to one database instance per 
 ### MySQL
 
 The `mysql` crate replaces pymysql, without TLS. The connection parameters are the pymysql keywords plus `dbname`, for example `{"host": "127.0.0.1", "port": 3306, "user": "root", "password": "...", "dbname": "work"}`. MySQL schemas are databases: an application schema `alfa` is a database beside `dbname`. Every connection runs in `ANSI_QUOTES` mode. MySQL commits each DDL statement, so a failed migration can stay partially applied, as in Python.
+
+### SQL Server
+
+The `tiberius` crate replaces pymssql. tiberius is asynchronous; `readers::mssql_reader::PymssqlConnection` drives it with a current-thread tokio runtime, so the API stays synchronous as in Python. Like pymssql, a connection without autocommit runs `BEGIN TRAN` and opens the next transaction after each commit or rollback. The client does not ask for TLS. The connection parameters are the pymssql keywords plus `dbname`, for example `{"server": "127.0.0.1", "port": "1433", "user": "sa", "password": "...", "dbname": "work"}`. The manager connection uses the `master` database.
 
 ## Library
 
@@ -77,7 +80,7 @@ The parity scripts run the Python reference and the Rust port on the same databa
 cargo build --example service
 ```
 
-`tests/pipeline_parity.py` runs each step twice on the same database: Python first, then Rust on a restored copy. The plan and apply results must be equal, including `plan_id`. The data after each step must be equal. The steps cover creation, added columns, removals, conversions in strict, force and backup modes, sequences, foreign keys, CHECK constraints and index changes. On DuckDB they also cover the conversion refusal on an indexed table and the removal of a serial sequence. The Python environment needs the `duckdb` and `pymysql` packages. The MySQL steps start a disposable `mysql:8` container, so Docker must run. PostgreSQL runs in a disposable cluster with a private Unix socket. `initdb` and `pg_ctl` must be on PATH.
+`tests/pipeline_parity.py` runs each step twice on the same database: Python first, then Rust on a restored copy. The plan and apply results must be equal, including `plan_id`. The data after each step must be equal. The steps cover creation, added columns, removals, conversions in strict, force and backup modes, sequences, foreign keys, CHECK constraints and index changes. On DuckDB they also cover the conversion refusal on an indexed table and the removal of a serial sequence. The Python environment needs the `duckdb`, `pymysql` and `pymssql` packages. The MySQL and SQL Server steps start disposable `mysql:8` and `mcr.microsoft.com/mssql/server:2022-latest` containers, so Docker must run. PostgreSQL runs in a disposable cluster with a private Unix socket. `initdb` and `pg_ctl` must be on PATH.
 
 ```sh
 cd tests
