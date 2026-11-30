@@ -101,6 +101,17 @@ pub(crate) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Python `structures.hashed_name`: `{obj_type}_{hash8}`, from the MD5 of
+/// `{schema}_{table}_{columns}_{obj_type}`.
+pub(crate) fn hashed_name(schema: &str, table: &str, columns: &[String], obj_type: &str) -> String {
+    use md5::{Digest, Md5};
+    let columns_str = columns.join("_");
+    let identifier = format!("{schema}_{table}_{columns_str}_{obj_type}");
+    let digest = Md5::digest(identifier.as_bytes());
+    let hash_suffix: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{obj_type}_{}", &hash_suffix[..8])
+}
+
 pub(crate) fn list(names: &[String]) -> String {
     names
         .iter()

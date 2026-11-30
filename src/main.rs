@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_some()
     };
     let force = flag("--force");
+    let allow_removals = flag("--allow-removals");
     // Backup implies force.
     let mode = match (flag("--backup"), force) {
         (true, _) => ConversionMode::Backup,
@@ -24,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let [operation, database, model] = args.as_slice() else {
         return Err(
-            "usage: asqueel-migration-rs plan|apply [--postgres] [--force] [--backup] DATABASE_OR_DSN STRUCTURE.json".into(),
+            "usage: asqueel-migration-rs plan|apply [--postgres] [--force] [--backup] [--allow-removals] DATABASE_OR_DSN STRUCTURE.json".into(),
         );
     };
     let json = fs::read_to_string(model)?;
@@ -39,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &Structure::from_postgres_json(&json)?,
             execute,
             mode,
+            allow_removals,
         )?;
         println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
@@ -51,9 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 Connection::open_in_memory()?
             };
-            plan_with_mode(&db, &desired, mode)?
+            plan_with_mode(&db, &desired, mode, allow_removals)?
         }
-        "apply" => apply_with_mode(&mut Connection::open(database)?, &desired, mode)?,
+        "apply" => apply_with_mode(
+            &mut Connection::open(database)?,
+            &desired,
+            mode,
+            allow_removals,
+        )?,
         _ => return Err("expected plan or apply".into()),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);

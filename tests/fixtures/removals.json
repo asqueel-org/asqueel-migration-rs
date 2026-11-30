@@ -1,0 +1,185 @@
+{
+ "root": {
+  "entity": "db",
+  "entity_name": "demo",
+  "schemas": {
+   "main": {
+    "entity": "schema",
+    "entity_name": "main",
+    "tables": {
+     "region": {
+      "entity": "table",
+      "entity_name": "region",
+      "attributes": {
+       "pkeys": "id"
+      },
+      "columns": {
+       "id": {
+        "entity": "column",
+        "entity_name": "id",
+        "attributes": {
+         "dtype": "I",
+         "notnull": "_auto_"
+        },
+        "schema_name": "main",
+        "table_name": "region",
+        "column_name": "id"
+       },
+       "name": {
+        "entity": "column",
+        "entity_name": "name",
+        "attributes": {
+         "dtype": "A",
+         "size": "0:40"
+        },
+        "schema_name": "main",
+        "table_name": "region",
+        "column_name": "name"
+       }
+      },
+      "relations": {},
+      "constraints": {},
+      "indexes": {},
+      "schema_name": "main",
+      "table_name": "region"
+     },
+     "customer": {
+      "entity": "table",
+      "entity_name": "customer",
+      "attributes": {
+       "pkeys": "id"
+      },
+      "columns": {
+       "id": {
+        "entity": "column",
+        "entity_name": "id",
+        "attributes": {
+         "dtype": "I",
+         "notnull": "_auto_"
+        },
+        "schema_name": "main",
+        "table_name": "customer",
+        "column_name": "id"
+       },
+       "region_id": {
+        "entity": "column",
+        "entity_name": "region_id",
+        "attributes": {
+         "dtype": "I"
+        },
+        "schema_name": "main",
+        "table_name": "customer",
+        "column_name": "region_id"
+       },
+       "name": {
+        "entity": "column",
+        "entity_name": "name",
+        "attributes": {
+         "dtype": "A",
+         "size": "0:40"
+        },
+        "schema_name": "main",
+        "table_name": "customer",
+        "column_name": "name"
+       }
+      },
+      "relations": {
+       "fk_1144aece": {
+        "entity": "relation",
+        "entity_name": "fk_1144aece",
+        "attributes": {
+         "related_schema": "main",
+         "related_table": "region",
+         "related_columns": [
+          "id"
+         ],
+         "constraint_type": "FOREIGN KEY",
+         "columns": [
+          "region_id"
+         ],
+         "constraint_name": "fk_1144aece"
+        },
+        "schema_name": "main",
+        "table_name": "customer"
+       }
+      },
+      "constraints": {},
+      "indexes": {
+       "idx_15575f7b": {
+        "entity": "index",
+        "entity_name": "idx_15575f7b",
+        "attributes": {
+         "columns": {
+          "name": null
+         },
+         "index_name": "customer_name"
+        },
+        "schema_name": "main",
+        "table_name": "customer"
+       }
+      },
+      "schema_name": "main",
+      "table_name": "customer"
+     },
+     "note": {
+      "entity": "table",
+      "entity_name": "note",
+      "attributes": {
+       "pkeys": "id"
+      },
+      "columns": {
+       "id": {
+        "entity": "column",
+        "entity_name": "id",
+        "attributes": {
+         "dtype": "I",
+         "notnull": "_auto_"
+        },
+        "schema_name": "main",
+        "table_name": "note",
+        "column_name": "id"
+       },
+       "customer_id": {
+        "entity": "column",
+        "entity_name": "customer_id",
+        "attributes": {
+         "dtype": "I"
+        },
+        "schema_name": "main",
+        "table_name": "note",
+        "column_name": "customer_id"
+       }
+      },
+      "relations": {
+       "fk_9e4224d7": {
+        "entity": "relation",
+        "entity_name": "fk_9e4224d7",
+        "attributes": {
+         "related_schema": "main",
+         "related_table": "customer",
+         "related_columns": [
+          "id"
+         ],
+         "constraint_type": "FOREIGN KEY",
+         "columns": [
+          "customer_id"
+         ],
+         "constraint_name": "fk_9e4224d7"
+        },
+        "schema_name": "main",
+        "table_name": "note"
+       }
+      },
+      "constraints": {},
+      "indexes": {},
+      "schema_name": "main",
+      "table_name": "note"
+     }
+    },
+    "schema_name": "main"
+   }
+  },
+  "extensions": {},
+  "event_triggers": {}
+ }
+}

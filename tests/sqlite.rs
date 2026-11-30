@@ -169,7 +169,7 @@ fn optional_backup_keeps_originals_and_only_nulls_failed_conversions() {
     let mut desired = fixture();
     desired["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"]
         ["dtype"] = json!("I");
-    apply_with_mode(&mut db, &parse(&desired), ConversionMode::Backup).unwrap();
+    apply_with_mode(&mut db, &parse(&desired), ConversionMode::Backup, false).unwrap();
     let rows: Vec<(Option<i64>, String)> = db
         .prepare("SELECT name,name_bck FROM customer ORDER BY id")
         .unwrap()
@@ -192,7 +192,7 @@ fn force_nulls_lost_values_without_a_backup_column() {
     let mut desired = fixture();
     desired["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"]
         ["dtype"] = json!("I");
-    apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force).unwrap();
+    apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force, false).unwrap();
     let rows: Vec<Option<i64>> = db
         .prepare("SELECT name FROM customer ORDER BY id")
         .unwrap()
@@ -225,14 +225,14 @@ fn force_blocks_lost_values_in_a_not_null_column() {
     let mut desired = initial.clone();
     desired["root"]["schemas"]["main"]["tables"]["customer"]["columns"]["name"]["attributes"]
         ["dtype"] = json!("I");
-    let blocked = plan_with_mode(&db, &parse(&desired), ConversionMode::Force)
+    let blocked = plan_with_mode(&db, &parse(&desired), ConversionMode::Force, false)
         .unwrap()
         .blocked;
     assert!(
         blocked.iter().any(|reason| reason.contains("NOT NULL")),
         "{blocked:?}"
     );
-    assert!(apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force).is_err());
+    assert!(apply_with_mode(&mut db, &parse(&desired), ConversionMode::Force, false).is_err());
     let unchanged: String = db
         .query_row("SELECT name FROM customer", [], |r| r.get(0))
         .unwrap();
