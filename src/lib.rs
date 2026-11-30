@@ -22,7 +22,10 @@ pub mod structures;
 pub mod validation;
 pub mod writers;
 
-pub use adapters::{database_for, PgAdapter, PgDatabase, SqliteAdapter, SqliteDatabase};
+pub use adapters::{
+    database_for, DuckdbAdapter, DuckdbDatabase, PgAdapter, PgDatabase, SqliteAdapter,
+    SqliteDatabase,
+};
 pub use exceptions::{Error, Result};
 pub use json_producer::JsonStructureProducer;
 pub use migrator::SqlMigrator;

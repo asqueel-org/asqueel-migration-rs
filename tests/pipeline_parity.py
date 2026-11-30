@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import duckdb
 import psycopg
 from psycopg import sql
 
@@ -134,6 +135,58 @@ class Sqlite:
             for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name"):
                 rows[name] = db.execute(f'SELECT *, typeof(rowid) FROM "{name}" ORDER BY rowid').fetchall()
         return objects, rows
+
+
+class Duckdb:
+    name = "duckdb"
+    schemas = ["alfa"]
+
+    def __init__(self, root):
+        self.path = root / "data" / "work.duckdb"
+        self.copy = root / "copy.duckdb"
+        self.existed = False
+
+    def connection(self):
+        return {"dbname": str(self.path)}
+
+    def save(self):
+        self.existed = self.path.exists()
+        if self.existed:
+            shutil.copyfile(self.path, self.copy)
+
+    def restore(self):
+        Path(f"{self.path}.wal").unlink(missing_ok=True)
+        if self.existed:
+            shutil.copyfile(self.copy, self.path)
+        else:
+            self.path.unlink(missing_ok=True)
+
+    def reset(self):
+        Path(f"{self.path}.wal").unlink(missing_ok=True)
+        self.path.unlink(missing_ok=True)
+
+    def execute(self, *statements):
+        with duckdb.connect(str(self.path)) as db:
+            for statement in statements:
+                db.execute(statement)
+
+    def dump(self):
+        if not self.path.exists():
+            return None
+        with duckdb.connect(str(self.path)) as db:
+            columns = db.execute("""SELECT schema_name, table_name, column_name, data_type, is_nullable,
+                column_default, comment FROM duckdb_columns() WHERE schema_name = 'alfa'
+                ORDER BY table_name, column_index""").fetchall()
+            constraints = db.execute("""SELECT table_name, constraint_type, constraint_text
+                FROM duckdb_constraints() WHERE schema_name = 'alfa' ORDER BY 1, 2, 3""").fetchall()
+            indexes = db.execute("""SELECT table_name, index_name, sql FROM duckdb_indexes()
+                WHERE schema_name = 'alfa' ORDER BY 1, 2""").fetchall()
+            tables = db.execute("""SELECT table_name, comment FROM duckdb_tables()
+                WHERE schema_name = 'alfa' ORDER BY 1""").fetchall()
+            sequences = db.execute("SELECT schema_name, sequence_name, last_value FROM duckdb_sequences() ORDER BY 1, 2").fetchall()
+            rows = {name: [tuple(map(str, row)) for row in db.execute(f'SELECT * FROM alfa."{name}" ORDER BY 1').fetchall()]
+                    for name, _ in tables}
+        return columns, constraints, indexes, tables, sequences, rows
 
 
 class Postgres:
@@ -309,6 +362,70 @@ def sequences(backend):
     twin(backend, "varchar widening, index change", "apply", JsonStructureProducer(wider).get_json_struct())
 
 
+def duckdb_model(happened="T", qty_index=True, loose_extra=(), drop_line=False):
+    event = {"name": "event", "pkey": "id", "comment": "events", "columns": [
+        {"name": "id", "dtype": "L", "notnull": True},
+        {"name": "name", "dtype": "A", "size": ":40", "unique": True},
+        {"name": "price", "dtype": "N", "size": "10,2", "comment": "unit price"},
+        {"name": "happened", "dtype": happened},
+        {"name": "day", "dtype": "D"},
+        {"name": "moment", "dtype": "DH"},
+        {"name": "active", "dtype": "B", "sqldefault": "true"},
+        {"name": "ratio", "dtype": "R"},
+        {"name": "serial_no", "dtype": "serial"},
+    ]}
+    line = {"name": "line", "pkey": "id", "columns": [
+        {"name": "id", "dtype": "I", "notnull": True},
+        {"name": "event_id", "dtype": "L"},
+        {"name": "qty", "dtype": "N"},
+    ], "relations": [
+        {"columns": ["event_id"], "related_schema": "alfa", "related_table": "event", "related_columns": ["id"]},
+    ], "indexes": [{"name": "line_qty", "columns": ["qty"]}] if qty_index else []}
+    loose = {"name": "loose", "pkey": "id", "columns": [
+        {"name": "id", "dtype": "I", "notnull": True},
+        {"name": "value", "dtype": "T"},
+        *loose_extra,
+    ]}
+    tables = [event, loose] if drop_line else [event, line, loose]
+    return JsonStructureProducer({"db": "demo", "schemas": [{"name": "alfa", "tables": tables}]}).get_json_struct()
+
+
+def loose_value(dtype, size=None):
+    structure = duckdb_model()
+    attributes = structure["root"]["schemas"]["alfa"]["tables"]["loose"]["columns"]["value"]["attributes"]
+    attributes["dtype"] = dtype
+    if size:
+        attributes["size"] = size
+    return structure
+
+
+def duckdb_steps(backend):
+    backend.reset()
+    initial = duckdb_model()
+    twin(backend, "create on a missing file", "plan", initial)
+    twin(backend, "create on a missing file", "apply", initial)
+    backend.execute("INSERT INTO alfa.event(id, name, price, happened) VALUES (1, 'a', 9.5, 'x')",
+                    "INSERT INTO alfa.line(id, event_id, qty) VALUES (1, 1, 2)",
+                    "INSERT INTO alfa.loose(id, value) VALUES (1, '42'), (2, NULL), (3, '0042')")
+    twin(backend, "aligned", "plan", initial)
+    extra = duckdb_model(loose_extra=[{"name": "note", "dtype": "T", "comment": "free text"}])
+    twin(backend, "add a column with a comment", "apply", extra)
+    for mode in ({}, {"force": True}, {"backup": True}):
+        label = "T -> I with a lost value " + (next(iter(mode)) if mode else "strict")
+        twin(backend, label, "plan", loose_value("I"), **mode)
+    twin(backend, "T -> I backup", "apply", loose_value("I"), backup=True)
+    twin(backend, "T -> I backup, next plan", "plan", loose_value("I"))
+    twin(backend, "N -> R on an indexed table", "plan", _qty_real())
+    twin(backend, "removed table and its sequence", "plan", duckdb_model(drop_line=True), allow_removals=True)
+    twin(backend, "removed index", "apply", duckdb_model(qty_index=False), allow_removals=True)
+
+
+def _qty_real():
+    structure = duckdb_model()
+    structure["root"]["schemas"]["alfa"]["tables"]["line"]["columns"]["qty"]["attributes"]["dtype"] = "R"
+    return structure
+
+
 def main():
     with TemporaryDirectory(prefix="asqpp-", dir="/tmp") as tmp:
         root = Path(tmp)
@@ -316,6 +433,7 @@ def main():
         customer_invoice(sqlite, "customer_invoice.json", "main")
         conversions(sqlite, "customer_invoice.json", "main")
         removals(sqlite, "removals.json", "main")
+        duckdb_steps(Duckdb(root))
         with cluster(root) as server:
             postgres = Postgres(server, "app")
             customer_invoice(postgres, "customer_invoice_postgres.json", "app")
