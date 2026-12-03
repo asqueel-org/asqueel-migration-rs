@@ -1,4 +1,4 @@
-"""Run after cargo build with asqueel-migration 0.3.5 and the sibling JS checkout."""
+"""Run after `cargo build --example service` with asqueel-migration 0.4.0 and the sibling JS checkout."""
 import itertools
 import json
 import os
@@ -26,10 +26,18 @@ def run(language, op, dbfile, modelfile, *, backup=False):
         finally:
             target.closeConnection()
     if language == "rust":
-        cmd = [PROJECT / "target/debug/asqueel-migration-rs"]
-    else:
-        cmd = ["node", PROJECT / "tests/sqlite_js.mjs",
-               os.environ.get("ASQUEEL_JS", PROJECT.parent / "asqueel-js")]
+        job = {"backend": "sqlite", "connection": {"dbname": str(dbfile)}, "application_schemas": ["main"],
+               "structure": json.loads(modelfile.read_text()), "op": op, "backup": backup}
+        process = subprocess.run([PROJECT / "target/debug/examples/service"], input=json.dumps(job),
+                                 text=True, capture_output=True)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, "service", process.stdout, process.stderr)
+        result = json.loads(process.stdout)
+        if op == "apply":
+            assert result["verified"], result
+        return bool(result["sql"].strip()), result["skipped_changes"]
+    cmd = ["node", PROJECT / "tests/sqlite_js.mjs",
+           os.environ.get("ASQUEEL_JS", PROJECT.parent / "asqueel-js")]
     result = json.loads(subprocess.run([*cmd, op, dbfile, modelfile, *(["--backup"] if backup else [])], text=True, capture_output=True, check=True).stdout)
     return bool(result["statements"]), result["blocked"]
 
