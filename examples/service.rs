@@ -6,11 +6,11 @@
 //! optional flags `allow_removals`, `force`, `backup`.
 //! `apply` plans first and passes the plan identifier, as the Python tests do.
 
-use asqueel_migration_rs::{apply_migration, database_for, plan_migration};
+use asqueel_migration::{apply_migration, database_for, plan_migration};
 use serde_json::{json, Value};
 use std::io::Read;
 
-fn run(job: &Value) -> asqueel_migration_rs::Result<Value> {
+fn run(job: &Value) -> asqueel_migration::Result<Value> {
     let flag = |key: &str| job.get(key).and_then(Value::as_bool).unwrap_or(false);
     let schemas = job["application_schemas"].as_array().map(|items| {
         items

@@ -2,6 +2,8 @@
 
 Rust port of the Asqueel migrator [asqueel-migration](https://github.com/asqueel-org/asqueel-migration) 0.4.0. It compares a `structure-1.0` document with a live database and produces the SQL that aligns the database.
 
+The crate on crates.io is `asqueel-migration`, the same name as the Python package.
+
 The port is a translation, not a second design. Each Rust module translates the Python module of the same name. Functions, steps, branches and names are the same. A name changes only for the Rust convention: `prepareMigrationCommands` becomes `prepare_migration_commands`. A reader who knows one implementation can find each function in the other.
 
 ## Backends
@@ -33,7 +35,7 @@ The `tiberius` crate replaces pymssql. tiberius is asynchronous; `readers::mssql
 The service functions have the same arguments and results as Python `plan_migration` and `apply_migration`. The results are the same JSON dicts, with the same `plan_id`.
 
 ```rust
-use asqueel_migration_rs::{apply_migration, database_for, plan_migration};
+use asqueel_migration::{apply_migration, database_for, plan_migration};
 use serde_json::json;
 
 let params = json!({"dbname": "clienti.db"}).as_object().unwrap().clone();
@@ -51,7 +53,7 @@ For PostgreSQL, the connection parameters are the psycopg keywords, for example 
 
 ## Command line
 
-`asqueel-migration-rs` translates the Python `asqueel-migrate` command. It reads a JSON job on stdin with `connection`, `structure` and optional `options`, and it migrates a PostgreSQL database.
+The command `asqueel-migrate` translates the Python command of the same name. It reads a JSON job on stdin with `connection`, `structure` and optional `options`, and it migrates a PostgreSQL database.
 
 ```sh
 cargo run -- migrate < job.json

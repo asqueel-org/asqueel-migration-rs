@@ -1,9 +1,9 @@
 //! SQLite round trip through `plan_migration` and `apply_migration`.
 //! The parity scripts compare the same calls with the Python reference.
 
-use asqueel_migration_rs::dictdiffer::{diff, Changes, PathKey};
-use asqueel_migration_rs::structures::hashed_name;
-use asqueel_migration_rs::{apply_migration, database_for, plan_migration, Error};
+use asqueel_migration::dictdiffer::{diff, Changes, PathKey};
+use asqueel_migration::structures::hashed_name;
+use asqueel_migration::{apply_migration, database_for, plan_migration, Error};
 use serde_json::{json, Map, Value};
 
 fn fixture() -> Value {
