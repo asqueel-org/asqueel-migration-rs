@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 import psycopg
+import pymssql
 import pymysql
 from psycopg import sql
 
@@ -274,6 +275,103 @@ class Mysql:
                     cursor.execute(f"SELECT * FROM `{name}`.`{table}` ORDER BY 1")
                     result[f"{name}.{table}"] = (create, [tuple(map(str, row)) for row in cursor.fetchall()])
         return result
+
+
+@contextmanager
+def mssql_server():
+    """Start a disposable SQL Server 2022 container on a free local port."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    password = "Parity!Passw0rd"
+    container = subprocess.run(["docker", "run", "-d", "--rm", "-e", "ACCEPT_EULA=Y",
+                                "-e", f"MSSQL_SA_PASSWORD={password}", "-p", f"127.0.0.1:{port}:1433",
+                                "mcr.microsoft.com/mssql/server:2022-latest"],
+                               check=True, capture_output=True, text=True).stdout.strip()
+    conf = {"server": "127.0.0.1", "port": str(port), "user": "sa", "password": password}
+    try:
+        deadline = time.monotonic() + 240
+        while True:
+            try:
+                pymssql.connect(**conf, database="master").close()
+                break
+            except pymssql.Error:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(3)
+        yield conf
+    finally:
+        subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+
+
+class Mssql:
+    name = "mssql"
+    schemas = ["alfa"]
+
+    def __init__(self, conf):
+        self.conf = conf
+        self.existed = False
+
+    def connection(self):
+        return {**self.conf, "dbname": "work"}
+
+    def admin(self, *statements):
+        with pymssql.connect(**self.conf, database="master", autocommit=True) as db, db.cursor() as cursor:
+            for statement in statements:
+                cursor.execute(statement)
+
+    def exists(self):
+        with pymssql.connect(**self.conf, database="master") as db, db.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM sys.databases WHERE name = 'work'")
+            return bool(cursor.fetchone()[0])
+
+    def save(self):
+        self.existed = self.exists()
+        if self.existed:
+            self.admin("BACKUP DATABASE [work] TO DISK = '/tmp/parity.bak' WITH INIT, COPY_ONLY")
+
+    def reset(self):
+        self.admin("IF DB_ID('work') IS NOT NULL ALTER DATABASE [work] SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+                   "DROP DATABASE IF EXISTS [work]")
+
+    def restore(self):
+        self.reset()
+        if self.existed:
+            self.admin("RESTORE DATABASE [work] FROM DISK = '/tmp/parity.bak' WITH REPLACE")
+
+    def execute(self, *statements):
+        with pymssql.connect(**self.conf, database="work", autocommit=True) as db, db.cursor() as cursor:
+            for statement in statements:
+                cursor.execute(statement)
+
+    def dump(self):
+        if not self.exists():
+            return None
+        with pymssql.connect(**self.conf, database="work") as db, db.cursor() as cursor:
+            cursor.execute("""SELECT s.name, t.name, c.name, ty.name, c.max_length, c.precision, c.scale,
+                c.is_nullable, c.is_identity, dc.definition FROM sys.tables t
+                JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.columns c ON c.object_id = t.object_id
+                JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+                LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id
+                AND dc.parent_column_id = c.column_id ORDER BY 1, 2, c.column_id""")
+            columns = cursor.fetchall()
+            cursor.execute("""SELECT OBJECT_NAME(parent_object_id), name, type FROM sys.objects
+                WHERE parent_object_id <> 0 AND type IN ('PK', 'UQ', 'F', 'C') ORDER BY 1, 2""")
+            constraints = cursor.fetchall()
+            cursor.execute("""SELECT OBJECT_NAME(object_id), name, is_unique FROM sys.indexes
+                WHERE name IS NOT NULL AND OBJECTPROPERTY(object_id, 'IsUserTable') = 1 ORDER BY 1, 2""")
+            indexes = cursor.fetchall()
+            cursor.execute("""SELECT s.name, t.name FROM sys.tables t JOIN sys.schemas s
+                ON s.schema_id = t.schema_id ORDER BY 1, 2""")
+            rows = {}
+            for schema, table in cursor.fetchall():
+                cursor.execute(f"SELECT * FROM [{schema}].[{table}] ORDER BY 1")
+                rows[f"{schema}.{table}"] = [tuple(map(str, row)) for row in cursor.fetchall()]
+        # SQL Server names a primary key PK__<table>__<random suffix>.
+        generated = lambda name: "PK__" if name.startswith("PK__") else name  # noqa: E731
+        constraints = [(table, generated(name), kind) for table, name, kind in constraints]
+        indexes = [(table, generated(name), unique) for table, name, unique in indexes]
+        return columns, constraints, indexes, rows
 
 
 class Postgres:
@@ -566,6 +664,41 @@ def mysql_steps(backend):
     twin(backend, "removed table", "apply", mysql_model("I", line=False), allow_removals=True)
 
 
+def mssql_steps(backend):
+    backend.reset()
+    initial = mysql_model()
+    twin(backend, "create on a missing database", "plan", initial)
+    twin(backend, "create on a missing database", "apply", initial)
+    backend.execute("INSERT INTO alfa.event(id, name, price, active) VALUES (1, 'a', 9.5, 1)",
+                    "INSERT INTO alfa.line(event_id, qty) VALUES (1, 2)",
+                    "INSERT INTO alfa.loose(id, value) VALUES (1, '42'), (2, NULL), (3, '0042')")
+    twin(backend, "aligned", "plan", initial)
+    twin(backend, "add columns", "apply", mysql_model(extra=[
+        {"name": "note", "dtype": "A", "size": ":20"},
+        {"name": "status", "dtype": "T", "notnull": True, "sqldefault": "'active'"}]))
+    for mode in ({}, {"force": True}, {"backup": True}):
+        label = "T -> I with a lost value " + (next(iter(mode)) if mode else "strict")
+        twin(backend, label, "plan", mysql_model("I"), **mode)
+    twin(backend, "T -> I backup", "apply", mysql_model("I"), backup=True)
+    twin(backend, "T -> I backup, next plan", "plan", mysql_model("I"))
+    twin(backend, "N -> R on an indexed column", "plan", _line_qty_real())
+    # A column with a DEFAULT constraint cannot be dropped: both engines fail.
+    twin(backend, "removed column with a default", "apply", mysql_model("I"), allow_removals=True)
+    kept = [{"name": "note", "dtype": "A", "size": ":20"},
+            {"name": "status", "dtype": "T", "notnull": True, "sqldefault": "'active'"},
+            {"name": "value_bck", "dtype": "T"}]
+    twin(backend, "removed index", "apply", mysql_model("I", qty_index=False, extra=kept), allow_removals=True)
+    twin(backend, "removed foreign key", "apply",
+         mysql_model("I", qty_index=False, relations=False, extra=kept), allow_removals=True)
+    twin(backend, "removed table", "apply", mysql_model("I", line=False, extra=kept), allow_removals=True)
+
+
+def _line_qty_real():
+    structure = mysql_model("I")
+    structure["root"]["schemas"]["alfa"]["tables"]["line"]["columns"]["qty"]["attributes"]["dtype"] = "R"
+    return structure
+
+
 def main():
     with TemporaryDirectory(prefix="asqpp-", dir="/tmp") as tmp:
         root = Path(tmp)
@@ -583,6 +716,8 @@ def main():
             sequences(postgres)
         with mysql_server() as (container, conf):
             mysql_steps(Mysql(container, conf))
+        with mssql_server() as conf:
+            mssql_steps(Mssql(conf))
     print("Python and Rust agree on every step.")
 
 

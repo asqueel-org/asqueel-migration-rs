@@ -1,6 +1,6 @@
 [package]
 name = "asqueel-migration-rs"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust port of the Asqueel migrator asqueel-migration 0.4.0"
@@ -17,3 +17,6 @@ postgres = "0.19"
 rusqlite = "0.32.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls"] }
+tokio = { version = "1", features = ["rt", "net"] }
+tokio-util = { version = "0.7", features = ["compat"] }

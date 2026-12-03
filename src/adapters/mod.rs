@@ -1,11 +1,13 @@
 //! Python `adapters`: one adapter and one database class per backend.
 
 pub mod duckdb_adapter;
+pub mod mssql_adapter;
 pub mod mysql_adapter;
 pub mod pg_adapter;
 pub mod sqlite_adapter;
 
 pub use duckdb_adapter::{DuckdbAdapter, DuckdbDatabase};
+pub use mssql_adapter::{MssqlAdapter, MssqlDatabase};
 pub use mysql_adapter::{MysqlAdapter, MysqlDatabase};
 pub use pg_adapter::{PgAdapter, PgDatabase};
 pub use sqlite_adapter::{SqliteAdapter, SqliteDatabase};
@@ -16,7 +18,14 @@ use rusqlite::Connection;
 use serde_json::{Map, Value};
 
 /// Python `DATABASE_CLASSES`: the backend names.
-pub const DATABASE_CLASSES: &[&str] = &["duckdb", "mysql", "postgres", "postgres3", "sqlite"];
+pub const DATABASE_CLASSES: &[&str] = &[
+    "duckdb",
+    "mssql",
+    "mysql",
+    "postgres",
+    "postgres3",
+    "sqlite",
+];
 
 /// Python `database_for`: build the database object of one backend.
 pub fn database_for<'a>(
@@ -40,6 +49,12 @@ pub fn database_for<'a>(
     }
     match name {
         "duckdb" => Ok(Box::new(DuckdbDatabase::new(
+            connection_params,
+            application_schemas,
+            read_only_schemas,
+            tenant_schemas,
+        )?)),
+        "mssql" => Ok(Box::new(MssqlDatabase::new(
             connection_params,
             application_schemas,
             read_only_schemas,
