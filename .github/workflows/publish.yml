@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: release
-      url: https://crates.io/crates/asqueel-migration-rs
+      url: https://crates.io/crates/asqueel-migration
     permissions:
       id-token: write
     steps:
@@ -56,5 +56,5 @@ jobs:
         run: |
           gh release create '${{ github.ref_name }}' \
             --repo='${{ github.repository }}' \
-            --title='asqueel-migration-rs ${{ github.ref_name }}' \
+            --title='asqueel-migration ${{ github.ref_name }}' \
             --notes-file=release-notes.md

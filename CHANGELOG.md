@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to asqueel-migration-rs are recorded here. The format follows
+All notable changes to asqueel-migration (Rust) are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
@@ -21,5 +21,5 @@ each Rust module translates the Python module of the same name.
   `DuckdbDatabase`, `MysqlDatabase` and `MssqlDatabase`.
 - The options `allow_removals`, `force`, `backup` and `ignore_constraint_name`.
 - Validation of a `structure-1.0` document against its JSON schema.
-- The command `asqueel-migration-rs` with `migrate`, `migrate --apply` and
+- The command `asqueel-migrate` with `migrate`, `migrate --apply` and
   `check`. It reads a JSON job on stdin and migrates a PostgreSQL database.
