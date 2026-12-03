@@ -12,6 +12,7 @@ fancy-regex = "0.19"
 indexmap = "2"
 jsonschema = { version = "0.49", default-features = false }
 md-5 = "0.11"
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
 postgres = "0.19"
 rusqlite = "0.32.1"
 serde_json = { version = "1", features = ["preserve_order"] }

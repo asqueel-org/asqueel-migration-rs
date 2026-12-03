@@ -23,8 +23,8 @@ pub mod validation;
 pub mod writers;
 
 pub use adapters::{
-    database_for, DuckdbAdapter, DuckdbDatabase, PgAdapter, PgDatabase, SqliteAdapter,
-    SqliteDatabase,
+    database_for, DuckdbAdapter, DuckdbDatabase, MysqlAdapter, MysqlDatabase, PgAdapter,
+    PgDatabase, SqliteAdapter, SqliteDatabase,
 };
 pub use exceptions::{Error, Result};
 pub use json_producer::JsonStructureProducer;
