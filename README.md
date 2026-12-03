@@ -10,8 +10,15 @@ The port is a translation, not a second design. Each Rust module translates the 
 | --- | --- | --- |
 | PostgreSQL | `PgDatabase` | `adapters::PgDatabase` |
 | SQLite | `SqliteDatabase` | `adapters::SqliteDatabase` |
+| DuckDB | `DuckdbDatabase` | `adapters::DuckdbDatabase` |
 
-DuckDB, MySQL and SQL Server follow in separate changes.
+MySQL and SQL Server follow in separate changes.
+
+### DuckDB
+
+The `duckdb` crate compiles its bundled DuckDB 2.0.1, the engine of the Python `duckdb` 2.0.1 package. A database file written by one implementation opens in the other. The first build of the crate takes several minutes.
+
+Python `duckdb.connect(path)` returns a connection to one database instance per file in the process. The Rust `DuckdbDatabase` keeps the same rule: the database, its adapter and its reader share one instance. `close_connection` closes it and releases the file.
 
 ## Library
 
@@ -65,7 +72,7 @@ The parity scripts run the Python reference and the Rust port on the same databa
 cargo build --example service
 ```
 
-`tests/pipeline_parity.py` runs each step twice on the same database: Python first, then Rust on a restored copy. The plan and apply results must be equal, including `plan_id`. The data after each step must be equal. The steps cover creation, added columns, removals, conversions in strict, force and backup modes, sequences, foreign keys, CHECK constraints and index changes. PostgreSQL runs in a disposable cluster with a private Unix socket. `initdb` and `pg_ctl` must be on PATH.
+`tests/pipeline_parity.py` runs each step twice on the same database: Python first, then Rust on a restored copy. The plan and apply results must be equal, including `plan_id`. The data after each step must be equal. The steps cover creation, added columns, removals, conversions in strict, force and backup modes, sequences, foreign keys, CHECK constraints and index changes. On DuckDB they also cover the conversion refusal on an indexed table and the removal of a serial sequence. The Python environment needs the `duckdb` package. PostgreSQL runs in a disposable cluster with a private Unix socket. `initdb` and `pg_ctl` must be on PATH.
 
 ```sh
 cd tests
