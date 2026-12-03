@@ -4,7 +4,12 @@ version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust port of the Asqueel migrator asqueel-migration 0.4.0"
-publish = false
+repository = "https://github.com/asqueel-org/asqueel-migration-rs"
+readme = "README.md"
+keywords = ["sql", "migration", "postgresql", "sqlite", "duckdb"]
+categories = ["database"]
+# Tests and examples need fixtures, a Python environment or sibling checkouts. They stay in the repository.
+exclude = [".github/", "tests/", "examples/"]
 
 [dependencies]
 duckdb = { version = "=1.20001.0", features = ["bundled"] }
