@@ -10,7 +10,7 @@ use crate::exceptions::{Error, Result};
 use crate::python::{
     get_bool, get_str, getpath, python_bool_opt, python_str, setdefault_list, text,
 };
-use crate::readers::base_reader::ColumnKeyed;
+use crate::readers::base_reader::{ColumnKeyed, IndexOpclasses};
 use crate::sqlite_conversion::{conversion_plan, Column};
 use crate::structures::{nested_defaultdict, unique_index_column};
 use crate::validation::StructureValidator;
@@ -47,6 +47,9 @@ pub struct SqlMigrator<'d, 'a> {
     pub conversion_connection: bool,
     /// Python `_conversion_guards`.
     pub conversion_guards: ConversionGuards,
+    /// Python `program_hooks`: keyed by the `(schema, table, trigger)` tuple,
+    /// the value is the `(trigger item, on_change_sql)` pair.
+    pub program_hooks: IndexMap<(String, String, String), (Value, String)>,
     pub source_structure: Value,
     orm_structure: Value,
 }
@@ -93,6 +96,7 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             conversion_checks: None,
             conversion_connection: false,
             conversion_guards: IndexMap::new(),
+            program_hooks: IndexMap::new(),
             source_structure: Value::Null,
             orm_structure: Value::Null,
         };
@@ -146,6 +150,7 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
         self.planned_backups = Map::new();
         self.applied_backups = Map::new();
         self.prepare_structures()?;
+        self.prepare_programs();
         self.commands = nested_defaultdict();
         self.removal_tables = IndexMap::new();
         self.sql_commands = Map::new();
@@ -170,6 +175,7 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             Ok(())
         })?;
         self.plan_table_removals()?;
+        self.plan_program_hooks();
         // Collect every changed column before rebuilding a table once.
         if self
             .db
@@ -274,6 +280,10 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             ("added", "constraint") => self.added_constraint(item),
             ("added", "extension") => self.added_extension(item),
             ("added", "event_trigger") => Ok(()),
+            ("added", "function") => self.added_function(item),
+            ("added", "trigger") => self.added_trigger(item),
+            ("changed", "function") => self.changed_function(item),
+            ("changed", "trigger") => self.changed_trigger(item),
             ("changed", "table") => self.changed_table(item, &attribute, &oldvalue, &newvalue),
             ("changed", "column") => self.changed_column(item, &attribute, &oldvalue, &newvalue),
             ("changed", "index") => self.changed_index(item, &attribute, &oldvalue, &newvalue),
@@ -290,6 +300,8 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             ("removed", "column") => self.removed_column(item),
             ("removed", "index") => self.removed_index(item),
             ("removed", "relation") => self.removed_relation(item),
+            ("removed", "function") => self.removed_function(item),
+            ("removed", "trigger") => self.removed_trigger(item),
             ("removed", "constraint") | ("removed", "extension") | ("removed", "event_trigger") => {
                 Ok(())
             }
@@ -399,6 +411,12 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
                     .get("dtype")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if dtype.as_deref() == Some("VEC") && !caps.contains(&"vector") {
+                    return Err(Error::SqlMigrationError(format!(
+                        "VEC is supported only by PostgreSQL: {tablepath}.{}",
+                        python_str(&column["entity_name"])
+                    )));
+                }
                 if !text_size_stored
                     && matches!(dtype.as_deref(), Some("A" | "C" | "P" | "T" | "X" | "Z"))
                 {
@@ -514,6 +532,38 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
                 }
             }
         }
+        if let Some(indexes) = table.get_mut("indexes").and_then(Value::as_object_mut) {
+            for index in indexes.values_mut() {
+                let attrs = index["attributes"]
+                    .as_object_mut()
+                    .expect("attributes dict");
+                if !python_bool_opt(attrs.get("opclasses")) {
+                    attrs.shift_remove("opclasses");
+                } else if !caps.contains(&"index_opclasses") {
+                    return Err(Error::SqlMigrationError(format!(
+                        "Index opclasses require PostgreSQL: {tablepath}"
+                    )));
+                }
+                if caps.contains(&"index_opclasses") {
+                    if attrs.get("method").and_then(Value::as_str) == Some("btree") {
+                        attrs.shift_remove("method");
+                    }
+                    if python_bool_opt(attrs.get("with_options")) {
+                        let options: Map<String, Value> = attrs["with_options"]
+                            .as_object()
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(key, value)| {
+                                        (key.clone(), Value::from(python_str(value)))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        attrs.insert("with_options".to_string(), Value::Object(options));
+                    }
+                }
+            }
+        }
         let index_capabilities = [
             ("index_where", "where"),
             ("index_method", "method"),
@@ -552,8 +602,75 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
         let fields = reader.fields();
         self.column_unique_objects = fields.column_unique_objects.clone();
         let column_unique_indexes = fields.column_unique_indexes.clone();
+        let index_opclasses = fields.index_opclasses.clone();
         self.match_explicit_unique_indexes(&column_unique_indexes);
+        if !index_opclasses.is_empty() {
+            self.match_index_opclasses(&index_opclasses);
+        }
         Ok(())
+    }
+
+    /// Match explicit defaults and qualified spellings only for the same catalog class.
+    fn match_index_opclasses(&mut self, catalog: &IndexOpclasses) {
+        let desired_schemas = self.orm_structure["root"]["schemas"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        for (schema, definition) in desired_schemas {
+            for (table, desired) in definition["tables"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+            {
+                let Some(actual) = self
+                    .sql_structure
+                    .get_mut("root")
+                    .and_then(|root| root.get_mut("schemas"))
+                    .and_then(|schemas| schemas.get_mut(&schema))
+                    .and_then(|owner| owner.get_mut("tables"))
+                    .and_then(|tables| tables.get_mut(&table))
+                    .and_then(|owner| owner.get_mut("indexes"))
+                else {
+                    continue;
+                };
+                let indexes = desired
+                    .get("indexes")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (key, index) in indexes {
+                    let Some(attrs) = actual.get_mut(&key).map(|entry| &mut entry["attributes"])
+                    else {
+                        continue;
+                    };
+                    let opclasses = index["attributes"]
+                        .get("opclasses")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (col, name) in opclasses {
+                        let identity = (
+                            schema.clone(),
+                            table.clone(),
+                            python_str(&attrs["index_name"]),
+                            col.clone(),
+                        );
+                        let known = catalog
+                            .get(&identity)
+                            .is_some_and(|(qualified, canonical)| {
+                                name.as_str() == Some(qualified.as_str())
+                                    || name.as_str() == Some(canonical.as_str())
+                            });
+                        if known {
+                            if attrs.get("opclasses").is_none() {
+                                attrs["opclasses"] = Value::Object(Map::new());
+                            }
+                            attrs["opclasses"][&col] = name;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Keep authored index declarations distinct from column unique=True.

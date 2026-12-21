@@ -35,7 +35,7 @@ pub use service::{apply_migration, plan_migration};
 pub use service::{migrate, migration_plan};
 pub use structures::{
     new_column_item, new_constraint_item, new_event_trigger_item, new_extension_item,
-    new_index_item, new_relation_item, new_schema_item, new_structure_root, new_table_item,
-    FORMAT_VERSION,
+    new_function_item, new_index_item, new_relation_item, new_schema_item, new_structure_root,
+    new_table_item, new_trigger_item, FORMAT_VERSION,
 };
 pub use validation::StructureValidator;

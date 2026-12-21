@@ -128,7 +128,10 @@ pub trait BaseAdapter {
         with_options: Option<&Map<String, Value>>,
         tablespace: Option<&str>,
         where_: Option<&str>,
+        opclasses: Option<&Map<String, Value>>,
     ) -> Result<String> {
+        // Python passes `opclasses` only to `PgAdapter.struct_create_index_sql`;
+        // `apply_table_capabilities` refuses them for every other dialect.
         self.writer().create_index_sql(
             schema_name,
             table_name,
@@ -139,6 +142,7 @@ pub trait BaseAdapter {
             with_options,
             tablespace,
             where_,
+            opclasses,
         )
     }
 

@@ -5,8 +5,9 @@
 
 use crate::adapters::pg_adapter::make_conninfo;
 use crate::exceptions::{Error, Result};
-use crate::readers::base_reader::{BaseReader, BaseReaderFields, TableMap};
+use crate::readers::base_reader::{BaseReader, BaseReaderFields, Programs, TableMap};
 use crate::sql::quote_identifier;
+use crate::structures::{new_function_item, new_schema_item, new_trigger_item};
 use postgres::types::{FromSql, Kind, ToSql, Type};
 use postgres::{Client, NoTls, SimpleQueryMessage};
 use serde_json::{json, Map, Value};
@@ -42,7 +43,11 @@ const SCHEMA_INFO_SQL: &str = r#"
         t.table_name,
         c.column_name,
         CASE WHEN c.data_type = 'USER-DEFINED' THEN c.udt_name ELSE c.data_type END AS data_type,
-        c.character_maximum_length,
+        CASE WHEN c.udt_name = 'vector' THEN (
+            SELECT NULLIF(a.atttypmod, -1) FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = format('%I.%I', c.table_schema, c.table_name)::regclass
+              AND a.attnum = c.ordinal_position
+        ) ELSE c.character_maximum_length END,
         c.is_nullable,
         c.column_default,
         c.numeric_precision,
@@ -161,19 +166,23 @@ const INDEXES_SQL: &str = r#"
         i.relname AS index_name,
         a.attname AS column_name,
         ix.indisunique AS is_unique,
-        ix.indoption[array_position(ix.indkey, a.attnum)] & 1 AS desc_order,
+        ix.indoption[pos.n] & 1 AS desc_order,
         am.amname AS index_method,
         spc.spcname AS tablespace,
         pg_get_expr(ix.indpred, t.oid) AS where_clause,
         i.reloptions AS with_options,
-        array_position(ix.indkey, a.attnum) AS ordinal_position,
+        pos.n AS ordinal_position,
         con.contype AS constraint_type,
-        ix.indexprs IS NOT NULL AS expressions
+        ix.indexprs IS NOT NULL AS expressions,
+        ns.nspname, opc.opcname, opc.opcdefault, pg_opclass_is_visible(opc.oid)
     FROM pg_class t
     JOIN pg_index ix ON t.oid = ix.indrelid
     JOIN pg_class i ON i.oid = ix.indexrelid
     JOIN pg_am am ON i.relam = am.oid
-    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+    CROSS JOIN LATERAL generate_subscripts(ix.indkey, 1) AS pos(n)
+    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[pos.n]
+    LEFT JOIN pg_opclass opc ON opc.oid = ix.indclass[pos.n]
+    LEFT JOIN pg_namespace ns ON ns.oid = opc.opcnamespace
     JOIN pg_namespace n ON t.relnamespace = n.oid
     LEFT JOIN pg_tablespace spc ON i.reltablespace = spc.oid
     LEFT JOIN pg_constraint con ON con.conindid = i.oid
@@ -181,6 +190,38 @@ const INDEXES_SQL: &str = r#"
         AND n.nspname = ANY($1)
     ORDER BY n.nspname, t.relname, i.relname, ordinal_position;
 "#;
+
+/// Python `PgReader.fetch_programs`: ordinary functions.
+const FUNCTIONS_SQL: &str = r#"
+            SELECT n.nspname, p.proname, oidvectortypes(p.proargtypes),
+                   pg_get_function_arguments(p.oid), pg_get_function_result(p.oid),
+                   l.lanname, p.prosrc, p.provolatile, p.prosecdef
+            FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            JOIN pg_language l ON l.oid=p.prolang
+            WHERE n.nspname=ANY($1) AND p.prokind='f' AND l.lanname IN ('sql','plpgsql')
+              AND p.proconfig IS NULL AND NOT p.proisstrict AND NOT p.proleakproof
+              AND p.proparallel='u' AND p.procost=100 AND (NOT p.proretset OR p.prorows=1000)
+              AND p.prosrc <> '' AND NOT EXISTS (
+                SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass
+                AND d.objid=p.oid AND d.deptype='e')
+            ORDER BY 1,2,3
+        "#;
+
+/// Python `PgReader.fetch_programs`: user triggers.
+const TRIGGERS_SQL: &str = r#"
+            SELECT n.nspname, c.relname, t.tgname, t.tgtype, f.nspname, p.proname,
+                   t.tgenabled, t.tgargs, CASE WHEN t.tgqual IS NOT NULL
+                        THEN pg_get_triggerdef(t.oid, true) END
+            FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
+            JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_namespace f ON f.oid=p.pronamespace
+            WHERE n.nspname=ANY($1) AND NOT t.tgisinternal AND t.tgconstraint=0
+              AND t.tgparentid=0 AND t.tgattr=''::int2vector AND t.tgtype & 64=0
+              AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL
+              AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_trigger'::regclass
+                              AND d.objid=t.oid AND d.deptype='e')
+            ORDER BY 1,2,3
+        "#;
 
 const EXTENSIONS_SQL: &str = r#"
     SELECT
@@ -236,6 +277,8 @@ impl<'a> FromSql<'a> for PgValue {
             Type::FLOAT4 => Value::from(f32::from_sql(ty, raw)? as f64),
             Type::FLOAT8 => Value::from(f64::from_sql(ty, raw)?),
             Type::CHAR => Value::from(((i8::from_sql(ty, raw)? as u8) as char).to_string()),
+            // Python `bytes`: a sequence of ints.
+            Type::BYTEA => Value::from(raw.to_vec()),
             Type::JSON | Type::JSONB => {
                 let text = if *ty == Type::JSONB { &raw[1..] } else { raw };
                 serde_json::from_slice(text)?
@@ -459,7 +502,7 @@ impl BaseReader for PgReader {
                     dtype = "T".to_string();
                     col["dtype"] = Value::from("T");
                 }
-            } else if dtype == "C" {
+            } else if dtype == "C" || dtype == "VEC" {
                 let size = col.shift_remove("length").unwrap_or(Value::Null);
                 if !size.is_null() {
                     col.insert("size".to_string(), Value::from(size.to_string()));
@@ -562,10 +605,11 @@ impl BaseReader for PgReader {
     }
 
     fn fetch_indexes(&mut self, schemas: &[String]) -> Result<TableMap> {
+        self.fields.index_opclasses.clear();
         let mut indexes = TableMap::new();
         for row in self.fetch(INDEXES_SQL, Some(schemas))? {
-            let [schema_name, table_name, index_name, column_name, is_unique, desc_order, index_method, tablespace, where_clause, with_options, _ordinal_position, constraint_type, expressions] =
-                <[Value; 13]>::try_from(row)
+            let [schema_name, table_name, index_name, column_name, is_unique, desc_order, index_method, tablespace, where_clause, with_options, _ordinal_position, constraint_type, expressions, namespace, opclass, default_class, visible] =
+                <[Value; 17]>::try_from(row)
                     .map_err(|_| Error::SqlMigrationError("row size".to_string()))?;
             let table_key = (text(&schema_name), text(&table_name));
             let index_name = text(&index_name);
@@ -591,6 +635,30 @@ impl BaseReader for PgReader {
                 Value::Null
             };
             table[&index_name]["columns"][text(&column_name)] = sort_order;
+            if let Some(opclass) = opclass.as_str().filter(|name| !name.is_empty()) {
+                let qualified = format!("{}.{opclass}", text(&namespace));
+                let canonical = if crate::python::python_bool(&visible) {
+                    opclass.to_string()
+                } else {
+                    qualified.clone()
+                };
+                let key = (
+                    text(&schema_name),
+                    text(&table_name),
+                    index_name.clone(),
+                    text(&column_name),
+                );
+                self.fields
+                    .index_opclasses
+                    .insert(key, (qualified, canonical.clone()));
+                if !crate::python::python_bool(&default_class) {
+                    let entry = &mut table[&index_name];
+                    if entry.get("opclasses").is_none() {
+                        entry["opclasses"] = json!({});
+                    }
+                    entry["opclasses"][text(&column_name)] = Value::from(canonical);
+                }
+            }
             if let Some(options) = with_options
                 .as_array()
                 .filter(|options| !options.is_empty())
@@ -657,6 +725,134 @@ impl BaseReader for PgReader {
             );
         }
         Ok(event_triggers)
+    }
+
+    /// Read ordinary functions and user triggers, excluding extension members.
+    fn fetch_programs(&mut self, schemas: &[String]) -> Result<Option<Programs>> {
+        let functions = self.fetch(FUNCTIONS_SQL, Some(schemas))?;
+        let triggers = self.fetch(TRIGGERS_SQL, Some(schemas))?;
+        Ok(Some((functions, triggers)))
+    }
+
+    fn process_programs(&mut self, data: Programs) -> Result<()> {
+        let (functions, triggers) = data;
+        for row in functions {
+            let [schema, name, identity, args, result, lang, body, volatility, definer] =
+                <[Value; 9]>::try_from(row)
+                    .map_err(|_| Error::SqlMigrationError("row size".to_string()))?;
+            let volatility = match volatility.as_str() {
+                Some("i") => "IMMUTABLE",
+                Some("s") => "STABLE",
+                Some("v") => "VOLATILE",
+                _ => {
+                    return Err(Error::SqlMigrationError(format!(
+                        "KeyError: {}",
+                        crate::python::python_repr(&volatility)
+                    )))
+                }
+            };
+            let security = if crate::python::python_bool(&definer) {
+                "DEFINER"
+            } else {
+                "INVOKER"
+            };
+            let mut attributes = Map::new();
+            attributes.insert("identity_arguments".to_string(), identity);
+            attributes.insert("arguments".to_string(), args);
+            attributes.insert("return_type".to_string(), result);
+            attributes.insert("language".to_string(), lang);
+            attributes.insert("body".to_string(), body);
+            attributes.insert("volatility".to_string(), Value::from(volatility));
+            attributes.insert("security".to_string(), Value::from(security));
+            let schema = text(&schema);
+            let item = new_function_item(&schema, &text(&name), Some(attributes));
+            let owner = self
+                .fields
+                .json_schemas()
+                .entry(schema.clone())
+                .or_insert_with(|| new_schema_item(&schema));
+            if owner.get("functions").is_none() {
+                owner["functions"] = json!({});
+            }
+            let entity_name = text(&item["entity_name"]);
+            owner["functions"][entity_name] = item;
+        }
+        for row in triggers {
+            let [schema, table, name, flags, namespace, function, enabled, args, definition] =
+                <[Value; 9]>::try_from(row)
+                    .map_err(|_| Error::SqlMigrationError("row size".to_string()))?;
+            let (schema, table) = (text(&schema), text(&table));
+            let Some(owner) = self
+                .fields
+                .json_schemas()
+                .get_mut(&schema)
+                .and_then(|owner| owner.get_mut("tables"))
+                .and_then(|tables| tables.get_mut(&table))
+            else {
+                continue;
+            };
+            let flags = flags.as_i64().unwrap_or_default();
+            let events = [
+                (4, "INSERT"),
+                (8, "DELETE"),
+                (16, "UPDATE"),
+                (32, "TRUNCATE"),
+            ];
+            let mut attrs = Map::new();
+            attrs.insert(
+                "timing".to_string(),
+                Value::from(if flags & 2 != 0 { "BEFORE" } else { "AFTER" }),
+            );
+            attrs.insert(
+                "for_each".to_string(),
+                Value::from(if flags & 1 != 0 { "ROW" } else { "STATEMENT" }),
+            );
+            attrs.insert(
+                "events".to_string(),
+                json!(events
+                    .iter()
+                    .filter(|(bit, _)| flags & bit != 0)
+                    .map(|(_, event)| *event)
+                    .collect::<Vec<_>>()),
+            );
+            attrs.insert("function_schema".to_string(), namespace);
+            attrs.insert("function_name".to_string(), function);
+            attrs.insert("enabled".to_string(), enabled);
+            // Python `bytes(args).decode().split('\x00')[:-1]`.
+            let bytes: Vec<u8> = args
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|byte| byte.as_u64().unwrap_or_default() as u8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let decoded = String::from_utf8(bytes)
+                .map_err(|error| Error::SqlMigrationError(error.to_string()))?;
+            let mut arguments: Vec<&str> = decoded.split('\0').collect();
+            arguments.pop();
+            attrs.insert("arguments".to_string(), json!(arguments));
+            if let Some(definition) = definition.as_str().filter(|text| !text.is_empty()) {
+                // Python `definition.split(' WHEN (', 1)[1].rsplit(') EXECUTE ', 1)[0]`.
+                let after_when = definition
+                    .split_once(" WHEN (")
+                    .map(|(_, rest)| rest)
+                    .ok_or_else(|| {
+                        Error::SqlMigrationError("IndexError: list index out of range".to_string())
+                    })?;
+                let condition = after_when
+                    .rsplit_once(") EXECUTE ")
+                    .map_or(after_when, |(head, _)| head);
+                attrs.insert("condition".to_string(), Value::from(condition));
+            }
+            let name = text(&name);
+            if owner.get("triggers").is_none() {
+                owner["triggers"] = json!({});
+            }
+            owner["triggers"][&name] = new_trigger_item(&schema, &table, &name, Some(attrs), None);
+        }
+        Ok(())
     }
 
     fn is_empty_column(
