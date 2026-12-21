@@ -34,9 +34,5 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/asqueel-org/asqueel-migration-rs"
-  },
-  "optionalDependencies": {
-    "@asqueel/asqueel-migration-engine-darwin-arm64": "0.5.0",
-    "@asqueel/asqueel-migration-engine-linux-x64-gnu": "0.5.0"
   }
 }

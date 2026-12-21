@@ -46,6 +46,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           maturin-version: v1.16.0
           rust-toolchain: stable
+          before-script-linux: dnf install -y openssl-devel pkgconf-pkg-config
           args: --locked --release --out dist
       - run: cd bindings/python/dist && shasum -a 256 *.whl | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7.0.2
@@ -122,7 +123,10 @@ jobs:
           (cd npm/${{ matrix.platform }} && npm pack --pack-destination "$RUNNER_TEMP/platform")
           if [ "$RUNNER_OS" = Linux ]; then
             mkdir -p "$RUNNER_TEMP/shared"
-            npm pack --pack-destination "$RUNNER_TEMP/shared"
+            # The platform packages do not exist on npm until the first release.
+            # Only the distributed wrapper needs them, not the build toolchain.
+            node package-wrapper.cjs "$RUNNER_TEMP/wrapper"
+            (cd "$RUNNER_TEMP/wrapper" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/shared")
             (cd "$RUNNER_TEMP/shared" && shasum -a 256 *.tgz | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY")
           fi
           (cd "$RUNNER_TEMP/platform" && shasum -a 256 *.tgz | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY")

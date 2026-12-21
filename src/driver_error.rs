@@ -282,10 +282,11 @@ fn sqlite_class(primary: i32) -> &'static str {
 pub fn sqlite_error(error: rusqlite::Error) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(failure, message) => {
-            let primary = failure.extended_code & 0xff;
+            let extended = failure.extended_code.get();
+            let primary = extended & 0xff;
             let text = message.clone().unwrap_or_else(|| failure.to_string());
             let mut driver_error = DriverError::new("sqlite3", sqlite_class(primary), text);
-            driver_error.code = Some(i64::from(failure.extended_code));
+            driver_error.code = Some(i64::from(extended));
             driver_error.into()
         }
         // An error of the rusqlite API, before SQLite: sqlite3 raises ProgrammingError.
@@ -431,6 +432,20 @@ pub fn duckdb_driver_error(message: String) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_unique_constraint_preserves_extended_code() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(x INTEGER UNIQUE); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let err = db.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+        let Error::DriverError(driver) = sqlite_error(err) else {
+            panic!("expected a SQLite driver error");
+        };
+        assert_eq!(driver.class, "IntegrityError");
+        let code = rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE;
+        assert_eq!(driver.code, Some(i64::from(code)));
+    }
 
     fn position(query: &str, loc: usize) -> String {
         let mut text = String::new();
