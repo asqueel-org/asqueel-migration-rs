@@ -6,6 +6,7 @@
 pub mod adapters;
 pub mod cli;
 pub mod command_builder;
+pub mod conversion_checks;
 pub mod database;
 pub mod dictdiffer;
 pub mod diff_engine;
@@ -29,7 +30,9 @@ pub use adapters::{
 pub use exceptions::{Error, Result};
 pub use json_producer::JsonStructureProducer;
 pub use migrator::SqlMigrator;
+#[allow(deprecated)]
 pub use service::{apply_migration, plan_migration};
+pub use service::{migrate, migration_plan};
 pub use structures::{
     new_column_item, new_constraint_item, new_event_trigger_item, new_extension_item,
     new_index_item, new_relation_item, new_schema_item, new_structure_root, new_table_item,

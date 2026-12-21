@@ -4,7 +4,8 @@
 //! `ExecutorMixin`. Here `SqlMigrator` is one struct; `diff_engine.rs`,
 //! `command_builder.rs` and `executor.rs` each add the methods of one mixin.
 
-use crate::database::Database;
+use crate::conversion_checks::ConversionChecks;
+use crate::database::{ConversionGuards, Database};
 use crate::exceptions::{Error, Result};
 use crate::python::{
     get_bool, get_str, getpath, python_bool_opt, python_str, setdefault_list, text,
@@ -38,7 +39,15 @@ pub struct SqlMigrator<'d, 'a> {
     /// Python `commands['db']['removals']['tables']`: a dict keyed by the
     /// `(schema_name, table_name)` tuple, which a JSON dict cannot hold.
     pub removal_tables: IndexMap<(String, String), Value>,
-    source_structure: Value,
+    /// Python `_conversion_checks`: `None` unless the service collects them.
+    pub conversion_checks: Option<ConversionChecks>,
+    /// Python `_conversion_connection is not None` and `_conversion_reader`:
+    /// the adapter holds the connection of its open `conversion_transaction`;
+    /// true makes the migrator read, measure and apply DDL through it.
+    pub conversion_connection: bool,
+    /// Python `_conversion_guards`.
+    pub conversion_guards: ConversionGuards,
+    pub source_structure: Value,
     orm_structure: Value,
 }
 
@@ -81,6 +90,9 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             planned_backups: Map::new(),
             applied_backups: Map::new(),
             removal_tables: IndexMap::new(),
+            conversion_checks: None,
+            conversion_connection: false,
+            conversion_guards: IndexMap::new(),
             source_structure: Value::Null,
             orm_structure: Value::Null,
         };
@@ -128,6 +140,9 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
 
     /// Prepare migration commands by comparing ORM and DB.
     pub fn prepare_migration_commands(&mut self) -> Result<()> {
+        // A low-level caller may execute these commands much later. PostgreSQL
+        // rechecks its recorded conversion assumptions under the same DDL lock.
+        self.conversion_guards = IndexMap::new();
         self.planned_backups = Map::new();
         self.applied_backups = Map::new();
         self.prepare_structures()?;
@@ -186,14 +201,25 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
                         .map(|map| map.keys().cloned().collect())
                         .unwrap_or_default();
                     let columns: Vec<Column> = changes.values().map(Column::from_value).collect();
+                    let use_connection = self.conversion_connection;
+                    let db = &mut *self.db;
+                    // Python `self._conversion_connection or self.db`.
+                    let mut execute = |sql: &str, parameters: &[Value]| {
+                        if use_connection {
+                            db.adapter().conversion_execute(sql, parameters)
+                        } else {
+                            db.execute(sql, parameters)
+                        }
+                    };
                     let (statements, losses, problem) = conversion_plan(
-                        &mut *self.db,
+                        &mut execute,
                         &schema,
                         &table,
                         &columns,
                         &desired_names,
                         self.force,
                         self.backup,
+                        self.conversion_checks.as_mut(),
                     )?;
                     if self.backup {
                         for (column, count) in &losses {
@@ -517,7 +543,11 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
     /// Extract the JSON structure from the actual database.
     pub fn extract_sql(&mut self, schemas: Option<&[String]>) -> Result<()> {
         let dbname = self.db.get_dbname();
-        let reader = self.db.adapter().reader();
+        let reader = if self.conversion_connection {
+            self.db.adapter().conversion_reader()?
+        } else {
+            self.db.adapter().reader()
+        };
         self.sql_structure = reader.get_json_struct(&dbname, schemas)?;
         let fields = reader.fields();
         self.column_unique_objects = fields.column_unique_objects.clone();

@@ -1,6 +1,7 @@
 //! Python `adapters.pg_adapter`: PostgreSQL adapter and database.
 
-use crate::database::{BaseAdapter, Database};
+use crate::conversion_checks::TableKey;
+use crate::database::{BaseAdapter, ConversionGuards, Database};
 use crate::exceptions::{Error, Result};
 use crate::python::python_str;
 use crate::readers::pg_reader::{psycopg_connect, row_values};
@@ -52,6 +53,9 @@ pub struct PgAdapter {
     dbname: String,
     pub writer: PgWriter,
     reader: Option<PgReader>,
+    /// Python: the connection that `conversion_transaction` yields, inside
+    /// the reader that `conversion_reader` returns for it.
+    conversion: Option<PgReader>,
 }
 
 impl PgAdapter {
@@ -61,7 +65,17 @@ impl PgAdapter {
             dbname,
             writer: PgWriter,
             reader: None,
+            conversion: None,
         }
+    }
+
+    fn conversion_connection(&mut self) -> Result<&mut Client> {
+        self.conversion
+            .as_mut()
+            .ok_or_else(|| {
+                Error::SqlMigrationError("no conversion transaction is open".to_string())
+            })?
+            .connection_mut()
     }
 
     /// Python `connect(manager=False, autocommit=False)`. The Rust driver
@@ -92,6 +106,114 @@ impl BaseAdapter for PgAdapter {
     fn reader(&mut self) -> &mut dyn BaseReader {
         let params = database_connection_params(&self.database_params, false);
         self.reader.get_or_insert_with(|| PgReader::new(params))
+    }
+
+    fn has_conversion_transaction(&self) -> bool {
+        true
+    }
+
+    /// Keep the conversion checks and DDL in one transaction on a private connection.
+    fn conversion_transaction(&mut self, tables: &[TableKey]) -> Result<()> {
+        let mut conn = self.connect(false)?;
+        let mut sorted: Vec<&TableKey> = tables.iter().collect();
+        sorted.sort();
+        let locked = (|| -> Result<()> {
+            // psycopg opens the transaction at the first statement.
+            conn.batch_execute("BEGIN")?;
+            for (schema, table) in sorted {
+                conn.batch_execute(&format!(
+                    "LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE",
+                    self.adapt_sql_name(schema),
+                    self.adapt_sql_name(table)
+                ))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = locked {
+            let _ = conn.batch_execute("ROLLBACK");
+            let _ = conn.close();
+            return Err(error);
+        }
+        let params = database_connection_params(&self.database_params, false);
+        self.conversion = Some(PgReader::with_connection(params, conn));
+        Ok(())
+    }
+
+    fn end_conversion_transaction(&mut self, success: bool) -> Result<()> {
+        let Some(mut conn) = self.conversion.take().and_then(PgReader::into_connection) else {
+            return Err(Error::SqlMigrationError(
+                "no conversion transaction is open".to_string(),
+            ));
+        };
+        let result = conn
+            .batch_execute(if success { "COMMIT" } else { "ROLLBACK" })
+            .map_err(Error::from);
+        let _ = conn.close();
+        result
+    }
+
+    fn conversion_execute(&mut self, sql: &str, _parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let rows = self.conversion_connection()?.query(sql, &[])?;
+        rows.iter().map(row_values).collect()
+    }
+
+    fn conversion_reader(&mut self) -> Result<&mut dyn BaseReader> {
+        match self.conversion.as_mut() {
+            Some(reader) => Ok(reader),
+            None => Err(Error::SqlMigrationError(
+                "no conversion transaction is open".to_string(),
+            )),
+        }
+    }
+
+    fn execute_conversion_ddl(&mut self, sql: &str) -> Result<()> {
+        self.conversion_connection()?.batch_execute(sql)?;
+        Ok(())
+    }
+
+    fn has_execute_guarded_ddl(&self) -> bool {
+        true
+    }
+
+    /// Protect separately prepared SqlMigrator/CLI commands from intervening writes.
+    fn execute_guarded_ddl(&mut self, guards: &ConversionGuards, sql: &str) -> Result<()> {
+        let tables: Vec<TableKey> = guards.keys().cloned().collect();
+        self.conversion_transaction(&tables)?;
+        let result = (|| -> Result<()> {
+            let mut sorted: Vec<(&TableKey, &Vec<(String, i64)>)> = guards.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (key, checks) in sorted {
+                let fields = checks
+                    .iter()
+                    .map(|(predicate, _)| format!("count(*) FILTER (WHERE {predicate})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let table = format!(
+                    "{}.{}",
+                    self.adapt_sql_name(&key.0),
+                    self.adapt_sql_name(&key.1)
+                );
+                let rows =
+                    self.conversion_execute(&format!("SELECT {fields} FROM {table}"), &[])?;
+                let counts: Vec<i64> = rows
+                    .first()
+                    .map(|row| {
+                        row.iter()
+                            .map(|value| value.as_i64().unwrap_or_default())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let expected: Vec<i64> = checks.iter().map(|(_, expected)| *expected).collect();
+                if counts != expected {
+                    return Err(Error::SqlMigrationError(format!(
+                        "lost value count changed for {table}"
+                    )));
+                }
+            }
+            self.execute_conversion_ddl(sql)
+        })();
+        let end = self.end_conversion_transaction(result.is_ok());
+        result.and(end)
     }
 
     fn execute(&mut self, sql: &str, auto_commit: bool, manager: bool) -> Result<()> {

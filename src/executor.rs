@@ -175,7 +175,17 @@ impl SqlMigrator<'_, '_> {
             .collect::<Vec<_>>()
             .join("\n");
         if !ddl_commands.is_empty() {
-            match self.db.adapter().execute(&ddl_commands, !atomic, false) {
+            let executed = if self.conversion_connection {
+                self.db.adapter().execute_conversion_ddl(&ddl_commands)
+            } else if !self.conversion_guards.is_empty() {
+                let guards = self.conversion_guards.clone();
+                self.db
+                    .adapter()
+                    .execute_guarded_ddl(&guards, &ddl_commands)
+            } else {
+                self.db.adapter().execute(&ddl_commands, !atomic, false)
+            };
+            match executed {
                 Ok(()) => {
                     phases_applied.push("ddl");
                     self.applied_backups = self.planned_backups.clone();

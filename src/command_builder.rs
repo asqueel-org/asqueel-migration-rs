@@ -335,11 +335,54 @@ impl SqlMigrator<'_, '_> {
     }
 
     pub fn is_empty_column(&mut self, item: &Value) -> Result<bool> {
-        self.db.adapter().struct_is_empty_column(
+        if self.conversion_checks.is_some() {
+            let (schema, table, name) = (
+                text(&item["schema_name"]),
+                text(&item["table_name"]),
+                text(&item["column_name"]),
+            );
+            let actual = self.sql_structure["root"]["schemas"][&schema]["tables"][&table]
+                ["columns"][&name]
+                .clone();
+            let predicate = format!(
+                "{} IS NOT NULL",
+                self.db.adapter_ref().adapt_sql_name(&name)
+            );
+            let checks = self.conversion_checks.as_mut().expect("checked above");
+            let (nonnull, _) = checks.add(
+                &schema,
+                &table,
+                &name,
+                &predicate,
+                &actual["attributes"]["dtype"],
+                &item["attributes"]["dtype"],
+            )?;
+            return Ok(nonnull == 0);
+        }
+        let empty = self.db.adapter().struct_is_empty_column(
             &text(&item["schema_name"]),
             &text(&item["table_name"]),
             &text(&item["column_name"]),
-        )
+        )?;
+        if empty {
+            let col = self
+                .db
+                .adapter_ref()
+                .adapt_sql_name(&text(&item["column_name"]));
+            self.guard_conversion(item, &format!("{col} IS NOT NULL"), 0);
+        }
+        Ok(empty)
+    }
+
+    /// Python `_guard_conversion`.
+    fn guard_conversion(&mut self, item: &Value, predicate: &str, expected: i64) {
+        if self.db.adapter_ref().has_execute_guarded_ddl() {
+            let key = (text(&item["schema_name"]), text(&item["table_name"]));
+            self.conversion_guards
+                .entry(key)
+                .or_default()
+                .push((predicate.to_string(), expected));
+        }
     }
 
     pub fn changed_column(
@@ -485,7 +528,11 @@ impl SqlMigrator<'_, '_> {
         newvalue: &Value,
     ) -> Result<()> {
         let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
-        let reader = self.db.adapter().reader();
+        let reader = if self.conversion_connection {
+            self.db.adapter().conversion_reader()?
+        } else {
+            self.db.adapter().reader()
+        };
         if !reader.reads_generated_expressions() {
             return Ok(());
         }
@@ -750,16 +797,29 @@ impl SqlMigrator<'_, '_> {
             let exact = format!("({converted})::{old_sql_type} IS NOT DISTINCT FROM {column}");
             (converted, exact)
         };
-        let rows = self.db.execute(
-            &format!(
-                "SELECT count(CASE WHEN NOT ({exact}) THEN 1 END), count(CASE WHEN {column} IS NULL THEN 1 END) FROM {full_table}"
-            ),
-            &[],
-        )?;
-        self.db.commit()?;
-        let row = rows.first().cloned().unwrap_or_default();
-        let lost = row.first().and_then(Value::as_i64).unwrap_or_default();
-        let nulls = row.get(1).and_then(Value::as_i64).unwrap_or_default();
+        let (lost, nulls) = if let Some(checks) = self.conversion_checks.as_mut() {
+            checks.add(
+                &schema_name,
+                &table_name,
+                column_name,
+                &format!("NOT ({exact})"),
+                &Value::from(oldvalue),
+                &Value::from(newvalue),
+            )?
+        } else {
+            let rows = self.db.execute(
+                &format!(
+                    "SELECT count(CASE WHEN NOT ({exact}) THEN 1 END), count(CASE WHEN {column} IS NULL THEN 1 END) FROM {full_table}"
+                ),
+                &[],
+            )?;
+            self.db.commit()?;
+            let row = rows.first().cloned().unwrap_or_default();
+            let lost = row.first().and_then(Value::as_i64).unwrap_or_default();
+            let nulls = row.get(1).and_then(Value::as_i64).unwrap_or_default();
+            self.guard_conversion(item, &format!("NOT ({exact})"), lost);
+            (lost, nulls)
+        };
         let change_type = if alter_using {
             None
         } else {

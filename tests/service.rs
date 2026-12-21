@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! SQLite round trip through `plan_migration` and `apply_migration`.
 //! The parity scripts compare the same calls with the Python reference.
 

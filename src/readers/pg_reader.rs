@@ -311,6 +311,9 @@ pub struct PgReader {
     fields: BaseReaderFields,
     pub connection_params: Map<String, Value>,
     conn: Option<Client>,
+    /// Python `_borrowed is not None`: `conn` belongs to the caller and
+    /// `connect` and `close` keep it.
+    borrowed: bool,
 }
 
 impl PgReader {
@@ -319,7 +322,32 @@ impl PgReader {
             fields: BaseReaderFields::default(),
             connection_params,
             conn: None,
+            borrowed: false,
         }
+    }
+
+    /// Python `PgReader(connection_params, connection=connection)`. Rust
+    /// moves the connection into the reader; `connection_mut` lends it back
+    /// and `into_connection` returns it.
+    pub fn with_connection(connection_params: Map<String, Value>, connection: Client) -> Self {
+        PgReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: Some(connection),
+            borrowed: true,
+        }
+    }
+
+    /// The borrowed connection.
+    pub fn connection_mut(&mut self) -> Result<&mut Client> {
+        self.conn
+            .as_mut()
+            .ok_or_else(|| Error::SqlMigrationError("the reader is not connected".to_string()))
+    }
+
+    /// Give the borrowed connection back to its owner.
+    pub fn into_connection(self) -> Option<Client> {
+        self.conn
     }
 
     pub fn dbname(&self) -> String {
@@ -356,12 +384,18 @@ impl BaseReader for PgReader {
     }
 
     fn connect(&mut self) -> Result<()> {
+        if self.borrowed {
+            return Ok(());
+        }
         let dbname = self.dbname();
         self.conn = Some(psycopg_connect(&self.connection_params, &dbname)?);
         Ok(())
     }
 
     fn close(&mut self) {
+        if self.borrowed {
+            return;
+        }
         if let Some(conn) = self.conn.take() {
             let _ = conn.close();
         }

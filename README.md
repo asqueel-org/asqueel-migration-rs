@@ -32,22 +32,25 @@ The `tiberius` crate replaces pymssql. tiberius is asynchronous; `readers::mssql
 
 ## Library
 
-The service functions have the same arguments and results as Python `plan_migration` and `apply_migration`. The results are the same JSON dicts, with the same `plan_id`.
+The service functions have the same arguments and results as Python 0.6.1 `migration_plan` and `migrate`. The results are the same JSON dicts, with the same `plan_id` and `analysis_id`. A plan from Python is valid for Rust, and a plan from Rust is valid for Python.
 
 ```rust
-use asqueel_migration::{apply_migration, database_for, plan_migration};
+use asqueel_migration::{database_for, migrate, migration_plan};
 use serde_json::json;
 
 let params = json!({"dbname": "clienti.db"}).as_object().unwrap().clone();
 let mut database = database_for("sqlite", params, Some(vec!["main".into()]), None, None, None)?;
 let structure = serde_json::from_str(&std::fs::read_to_string("model.json")?)?;
-// allow_removals, force, backup, ignore_constraint_name
-let plan = plan_migration(&mut *database, &structure, false, false, false, true)?;
-let result = apply_migration(
-    &mut *database, &structure, plan["plan_id"].as_str().unwrap(), false, false, false, true,
-)?;
+// analyze, allow_removals, force, backup, ignore_constraint_name
+let plan = migration_plan(&mut *database, &structure, false, false, false, false, true)?;
+// expected_plan: None, a plan dict or a plan identifier
+let result = migrate(&mut *database, &structure, Some(&plan), false, false, false, true)?;
 assert_eq!(result["verified"], true);
 ```
+
+A structural plan reads no table data. With `analyze`, the plan also counts the incompatible values and the NULL values of each converted column, with one query per table. `migrate` measures again before it applies the DDL. On PostgreSQL it locks the converted tables in `ACCESS EXCLUSIVE` mode first. On SQLite it reserves the database with `BEGIN IMMEDIATE`. The measure, the catalog reading and the DDL use that transaction. A plan that no longer agrees with the database is refused before any change. `database.migration_plan(...)` and `database.migrate(...)` do the same on a `dyn Database`.
+
+`plan_migration` and `apply_migration` stay available and are deprecated, as in Python 0.6.1.
 
 For PostgreSQL, the connection parameters are the psycopg keywords, for example `{"host": "/tmp", "user": "postgres", "dbname": "clienti"}`. Only SQLite accepts a connection that the caller opened, as in Python.
 
@@ -90,6 +93,14 @@ LC_ALL=en_US.UTF-8 python pipeline_parity.py
 ```
 
 `tests/parity.py`, `tests/conversions.py` and `tests/backups.py` also compare with the JavaScript migrator on SQLite. They need Node with `node:sqlite` and a checkout of `asqueel-js` with its dependencies. Set `ASQUEEL_JS` if the checkout is not the sibling directory.
+
+`tests/service_parity.py` compares `migration_plan` and `migrate` with Python 0.6.1 on SQLite and PostgreSQL: structural and analysed plans, reviews by plan dict and by identifier, stale and invalid reviews, conversions in strict, force and backup modes and the exchange of plans between the two engines. `tests/postgres_service.py` starts a disposable cluster and runs `tests/postgres_service.rs`: table locks, rollback, late writes and the guarded DDL of a low-level `SqlMigrator`. Without that cluster, `cargo test` reports these tests as passed and prints that they are skipped.
+
+```sh
+cd tests
+LC_ALL=en_US.UTF-8 python service_parity.py
+LC_ALL=en_US.UTF-8 python postgres_service.py
+```
 
 ```sh
 cd tests

@@ -93,6 +93,9 @@ pub struct SqliteReader<'a> {
     pub connection_params: Map<String, Value>,
     conn: Option<Connection>,
     borrowed: Option<&'a Connection>,
+    /// Python `_borrowed is not None` for a connection that Rust moves into
+    /// the reader: `connect` and `close` keep `conn`.
+    lent: bool,
     connected: bool,
     pub schema_files: IndexMap<String, String>,
 }
@@ -108,9 +111,35 @@ impl<'a> SqliteReader<'a> {
             connection_params,
             conn: None,
             borrowed: connection,
+            lent: false,
             connected: false,
             schema_files: schemas,
         }
+    }
+
+    /// Python `SqliteReader(..., connection=connection)` for a connection
+    /// that the adapter opened. Rust moves it into the reader.
+    pub fn with_lent_connection(
+        connection_params: Map<String, Value>,
+        schemas: IndexMap<String, String>,
+        connection: Connection,
+    ) -> Self {
+        SqliteReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: Some(connection),
+            borrowed: None,
+            lent: true,
+            connected: false,
+            schema_files: schemas,
+        }
+    }
+
+    /// The borrowed or lent connection, connected or not.
+    pub fn lent_connection(&self) -> Result<&Connection> {
+        self.borrowed
+            .or(self.conn.as_ref())
+            .ok_or_else(|| Error::SqlMigrationError("the reader is not connected".to_string()))
     }
 
     pub fn dbname(&self) -> String {
@@ -586,7 +615,7 @@ impl BaseReader for SqliteReader<'_> {
     }
 
     fn connect(&mut self) -> Result<()> {
-        if self.borrowed.is_some() {
+        if self.borrowed.is_some() || self.lent {
             self.connected = true;
             return Ok(());
         }
@@ -622,7 +651,9 @@ impl BaseReader for SqliteReader<'_> {
     }
 
     fn close(&mut self) {
-        self.conn = None;
+        if !self.lent {
+            self.conn = None;
+        }
         self.connected = false;
     }
 

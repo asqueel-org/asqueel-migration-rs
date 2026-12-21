@@ -19,7 +19,7 @@
 //!    `<column>_bck` keeps the original value.
 //! 6. Check the row count, the count of lost values and the backup copies.
 //! 7. Restore `sqlite_sequence`, the indexes and the triggers.
-use crate::database::Database;
+use crate::conversion_checks::ConversionChecks;
 use crate::exceptions::Result;
 use crate::sql::quote_identifier;
 use indexmap::IndexMap;
@@ -181,66 +181,68 @@ pub type ConversionPlan = (Vec<String>, IndexMap<String, i64>, Option<String>);
 /// `type` and the target `affinity`. Without force or backup, a lost value
 /// blocks the plan. With force, each lost value becomes NULL. With backup,
 /// each column with lost values also keeps its original values in `<column>_bck`.
+/// Python `db.execute(sql, parameters).fetchall()`.
+pub type Execute<'e> = dyn FnMut(&str, &[Value]) -> Result<Vec<Vec<Value>>> + 'e;
+
+/// `db` is Python `db` or `connection`: only `execute(sql, parameters)` is used.
+#[allow(clippy::too_many_arguments)]
 pub fn conversion_plan(
-    db: &mut dyn Database,
+    db: &mut Execute,
     schema: &str,
     table: &str,
     columns: &[Column],
     desired_names: &[String],
     force: bool,
     backup: bool,
+    checks: Option<&mut ConversionChecks>,
 ) -> Result<ConversionPlan> {
+    let mut checks = checks;
     let q_schema = quote_identifier(schema);
     let dest = format!("{q_schema}.{}", quote_identifier(table));
     let catalog = format!("{q_schema}.sqlite_schema");
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let integer = |value: &Value| value.as_i64().unwrap_or_default();
     // (name, type, notnull, pk, hidden)
-    let info: Vec<(String, String, bool, i64, i64)> = db
-        .execute(
-            "SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?, ?) ORDER BY cid",
-            &[Value::from(table), Value::from(schema)],
-        )?
-        .iter()
-        .map(|r| {
-            (
-                text(&r[0]),
-                text(&r[1]),
-                integer(&r[2]) != 0,
-                integer(&r[3]),
-                integer(&r[4]),
-            )
-        })
-        .collect();
+    let info: Vec<(String, String, bool, i64, i64)> = db(
+        "SELECT name, type, \"notnull\", pk, hidden FROM pragma_table_xinfo(?, ?) ORDER BY cid",
+        &[Value::from(table), Value::from(schema)],
+    )?
+    .iter()
+    .map(|r| {
+        (
+            text(&r[0]),
+            text(&r[1]),
+            integer(&r[2]) != 0,
+            integer(&r[3]),
+            integer(&r[4]),
+        )
+    })
+    .collect();
     // (name, type, sql)
-    let objects: Vec<(String, String, String)> = db
-        .execute(
+    let objects: Vec<(String, String, String)> = db(
             &format!("SELECT name, type, sql FROM {catalog} WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY rowid"),
             &[Value::from(table)],
         )?
         .iter()
         .map(|r| (text(&r[0]), text(&r[1]), text(&r[2])))
         .collect();
-    let table_list: Option<(String, bool)> = db
-        .execute(
-            "SELECT type, wr FROM pragma_table_list WHERE schema = ? AND name = ?",
-            &[Value::from(schema), Value::from(table)],
-        )?
-        .first()
-        .map(|r| (text(&r[0]), integer(&r[1]) != 0));
-    let temp_trigger: Option<i64> = db
-        .execute(
-            "SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE",
-            &[Value::from(table)],
-        )?
-        .first()
-        .map(|r| integer(&r[0]));
-    let has_sequence = !db
-        .execute(
-            &format!("SELECT 1 FROM {catalog} WHERE name = 'sqlite_sequence'"),
-            &[],
-        )?
-        .is_empty();
+    let table_list: Option<(String, bool)> = db(
+        "SELECT type, wr FROM pragma_table_list WHERE schema = ? AND name = ?",
+        &[Value::from(schema), Value::from(table)],
+    )?
+    .first()
+    .map(|r| (text(&r[0]), integer(&r[1]) != 0));
+    let temp_trigger: Option<i64> = db(
+        "SELECT 1 FROM sqlite_temp_schema WHERE type = 'trigger' AND tbl_name = ? COLLATE NOCASE",
+        &[Value::from(table)],
+    )?
+    .first()
+    .map(|r| integer(&r[0]));
+    let has_sequence = !db(
+        &format!("SELECT 1 FROM {catalog} WHERE name = 'sqlite_sequence'"),
+        &[],
+    )?
+    .is_empty();
 
     let by_name: BTreeMap<&str, &(String, String, bool, i64, i64)> =
         info.iter().map(|row| (row.0.as_str(), row)).collect();
@@ -296,9 +298,28 @@ pub fn conversion_plan(
     for column in columns {
         let name = column.name;
         let condition = exact_condition(&q[name], affinity[name]);
-        if force || backup {
+        if let Some(checks) = checks.as_deref_mut() {
+            let (count, _) = checks.add(
+                schema,
+                table,
+                name,
+                &format!("NOT {condition}"),
+                &Value::from(by_name[name].1.clone()),
+                &Value::from(column.r#type),
+            )?;
+            if count != 0 && !(force || backup) {
+                return Ok((
+                    vec![],
+                    IndexMap::new(),
+                    Some("conversion would lose values".into()),
+                ));
+            }
+            if count != 0 {
+                losses.insert(name.to_owned(), count);
+            }
+        } else if force || backup {
             let count = integer(
-                &db.execute(
+                &db(
                     &format!("SELECT count(*) FROM {dest} WHERE NOT {condition}"),
                     &[],
                 )?[0][0],
@@ -307,7 +328,7 @@ pub fn conversion_plan(
                 losses.insert(name.to_owned(), count);
             }
         } else if integer(
-            &db.execute(
+            &db(
                 &format!("SELECT EXISTS(SELECT 1 FROM {dest} WHERE NOT {condition})"),
                 &[],
             )?[0][0],

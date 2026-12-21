@@ -1,5 +1,6 @@
 //! Python `adapters.sqlite_adapter`: SQLite adapter and database.
 
+use crate::conversion_checks::TableKey;
 use crate::database::{BaseAdapter, Database};
 use crate::exceptions::{Error, Result};
 use crate::readers::sqlite_reader::sqlite_fetchall;
@@ -80,6 +81,8 @@ pub struct SqliteAdapter<'a> {
     borrowed_connection: Option<&'a Connection>,
     pub writer: SqliteWriter,
     reader: Option<SqliteReader<'a>>,
+    /// Python: the connection that `conversion_transaction` yields.
+    conversion: Option<SqliteTransaction<'a>>,
 }
 
 impl<'a> SqliteAdapter<'a> {
@@ -178,39 +181,143 @@ impl BaseAdapter for SqliteAdapter<'_> {
     }
 
     fn execute(&mut self, sql: &str, _auto_commit: bool, _manager: bool) -> Result<()> {
+        let statements = self.split_statements(sql);
+        let rebuild = statements
+            .iter()
+            .any(|stmt| stmt.starts_with("CREATE TEMP TABLE \"__asq_verify\" ("));
+        let transaction = self.transaction(rebuild)?;
+        let connection = transaction.reader.lent_connection()?;
+        let result = (|| -> Result<()> {
+            for statement in &statements {
+                run(connection, statement)?;
+            }
+            Ok(())
+        })();
+        transaction.exit(&self.writer, result)
+    }
+
+    fn has_conversion_transaction(&self) -> bool {
+        true
+    }
+
+    /// SQLite's write reservation applies to the database, not individual tables.
+    fn conversion_transaction(&mut self, _tables: &[TableKey]) -> Result<()> {
+        self.conversion = Some(self.transaction(true)?);
+        Ok(())
+    }
+
+    fn end_conversion_transaction(&mut self, success: bool) -> Result<()> {
+        let Some(transaction) = self.conversion.take() else {
+            return Err(Error::SqlMigrationError(
+                "no conversion transaction is open".to_string(),
+            ));
+        };
+        let result = if success {
+            Ok(())
+        } else {
+            Err(Error::SqlMigrationError("conversion aborted".to_string()))
+        };
+        match transaction.exit(&self.writer, result) {
+            Err(_) if !success => Ok(()),
+            other => other,
+        }
+    }
+
+    fn conversion_execute(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        let transaction = self.conversion.as_ref().ok_or_else(no_conversion)?;
+        sqlite_fetchall(transaction.reader.lent_connection()?, sql, parameters)
+    }
+
+    fn conversion_reader(&mut self) -> Result<&mut dyn BaseReader> {
+        match self.conversion.as_mut() {
+            Some(transaction) => Ok(&mut transaction.reader),
+            None => Err(no_conversion()),
+        }
+    }
+
+    fn execute_conversion_ddl(&mut self, sql: &str) -> Result<()> {
+        let statements = self.split_statements(sql);
+        let transaction = self.conversion.as_ref().ok_or_else(no_conversion)?;
+        let connection = transaction.reader.lent_connection()?;
+        for statement in &statements {
+            run(connection, statement)?;
+        }
+        Ok(())
+    }
+}
+
+fn no_conversion() -> Error {
+    Error::SqlMigrationError("no conversion transaction is open".to_string())
+}
+
+/// Python `SqliteAdapter._transaction(rebuild)`, a context manager. Rust
+/// splits it: `SqliteAdapter::transaction` runs the code before `yield`,
+/// `SqliteTransaction::exit` runs the code after it. The reader holds the
+/// connection, so that `conversion_reader` reads through it.
+pub struct SqliteTransaction<'a> {
+    reader: SqliteReader<'a>,
+    rebuild: bool,
+    foreign_keys: i64,
+}
+
+impl<'a> SqliteAdapter<'a> {
+    fn transaction(&self, rebuild: bool) -> Result<SqliteTransaction<'a>> {
         let borrowed = self.borrowed_connection;
         if borrowed.is_some_and(|connection| !connection.is_autocommit()) {
             return Err(Error::SqlMigrationError(
                 "Commit or rollback before applying a migration".to_string(),
             ));
         }
-        let owned = match borrowed {
-            Some(_) => None,
-            None => Some(self.connect_creating()?),
+        let reader = match borrowed {
+            Some(connection) => SqliteReader::new(
+                self.connection_params.clone(),
+                self.schema_files.clone(),
+                Some(connection),
+            ),
+            None => SqliteReader::with_lent_connection(
+                self.connection_params.clone(),
+                self.schema_files.clone(),
+                self.connect_creating()?,
+            ),
         };
-        let connection = borrowed.or(owned.as_ref()).expect("a connection");
-        let statements = self.split_statements(sql);
-        let rebuild = statements
-            .iter()
-            .any(|stmt| stmt.starts_with("CREATE TEMP TABLE \"__asq_verify\" ("));
+        let connection = reader.lent_connection()?;
         let foreign_keys = sqlite_fetchall(connection, "PRAGMA foreign_keys", &[])?[0][0]
             .as_i64()
             .unwrap_or_default();
-        let result = (|| -> Result<()> {
+        let entered = (|| -> Result<()> {
             if rebuild {
+                // Dropping a parent must never fire ON DELETE CASCADE while
+                // replacing its schema. Check every attached database before commit.
                 run(connection, "PRAGMA foreign_keys=OFF")?;
             }
             run(
                 connection,
                 if rebuild { "BEGIN IMMEDIATE" } else { "BEGIN" },
             )?;
-            for statement in &statements {
-                run(connection, statement)?;
-            }
-            if rebuild {
+            Ok(())
+        })();
+        let transaction = SqliteTransaction {
+            reader,
+            rebuild,
+            foreign_keys,
+        };
+        match entered {
+            Ok(()) => Ok(transaction),
+            Err(error) => Err(transaction.exit(&self.writer, Err(error)).unwrap_err()),
+        }
+    }
+}
+
+impl SqliteTransaction<'_> {
+    /// Python code after `yield`: commit on success, roll back on error,
+    /// then restore the foreign key pragma.
+    fn exit(self, writer: &SqliteWriter, body: Result<()>) -> Result<()> {
+        let connection = self.reader.lent_connection()?;
+        let result = body.and_then(|()| {
+            if self.rebuild {
                 for row in sqlite_fetchall(connection, "PRAGMA database_list", &[])? {
                     let schema = row[1].as_str().unwrap_or_default().to_string();
-                    let name = self.writer.quote_identifier(&schema);
+                    let name = writer.quote_identifier(&schema);
                     if !sqlite_fetchall(
                         connection,
                         &format!("PRAGMA {name}.foreign_key_check"),
@@ -226,14 +333,16 @@ impl BaseAdapter for SqliteAdapter<'_> {
             }
             run(connection, "COMMIT")?;
             Ok(())
-        })();
+        });
         if result.is_err() && !connection.is_autocommit() {
             let _ = run(connection, "ROLLBACK");
         }
-        if rebuild {
-            run(connection, &format!("PRAGMA foreign_keys={foreign_keys}"))?;
+        if self.rebuild {
+            run(
+                connection,
+                &format!("PRAGMA foreign_keys={}", self.foreign_keys),
+            )?;
         }
-        drop(owned);
         result
     }
 }
@@ -278,6 +387,7 @@ impl<'a> SqliteDatabase<'a> {
             borrowed_connection: connection,
             writer: SqliteWriter,
             reader: None,
+            conversion: None,
         };
         Ok(SqliteDatabase {
             connection_params,
@@ -353,6 +463,10 @@ impl Database for SqliteDatabase<'_> {
             return;
         }
         self.connection = None;
+    }
+
+    fn has_borrowed_connection(&self) -> bool {
+        self.borrowed_connection.is_some()
     }
 
     fn get_application_schemas(&self) -> Vec<String> {
