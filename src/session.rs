@@ -249,12 +249,7 @@ impl<R: std::io::BufRead, W: std::io::Write> StepSession<R, W> {
             ));
         }
         let reply: Value = serde_json::from_str(&line)?;
-        if let Some(message) = reply.get("error") {
-            return Err(Error::SqlMigrationError(crate::python::python_str(message)));
-        }
-        reply.get(key).cloned().ok_or_else(|| {
-            Error::SqlMigrationError(format!("step protocol: the reply has no '{key}': {line}"))
-        })
+        reply_value(&reply, key)
     }
 
     /// Write the final line of the protocol.
@@ -271,37 +266,115 @@ impl<R: std::io::BufRead, W: std::io::Write> StepSession<R, W> {
     }
 }
 
+/// The steps of the protocol on one transport: send one step, return the
+/// value of `key` in the reply.
+trait Steps {
+    fn step(&mut self, request: Value, key: &str) -> Result<Value>;
+}
+
+/// The value of `key` in one reply of the caller.
+fn reply_value(reply: &Value, key: &str) -> Result<Value> {
+    if let Some(message) = reply.get("error") {
+        return Err(Error::SqlMigrationError(crate::python::python_str(message)));
+    }
+    reply.get(key).cloned().ok_or_else(|| {
+        Error::SqlMigrationError(format!("step protocol: the reply has no '{key}': {reply}"))
+    })
+}
+
+fn step_query(steps: &mut impl Steps, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+    let rows = steps.step(
+        serde_json::json!({"step": "query", "sql": sql, "parameters": parameters}),
+        "rows",
+    )?;
+    let Value::Array(rows) = rows else {
+        return Err(Error::SqlMigrationError(
+            "step protocol: 'rows' must be a list".to_string(),
+        ));
+    };
+    rows.into_iter()
+        .map(|row| match row {
+            Value::Array(values) => Ok(values),
+            _ => Err(Error::SqlMigrationError(
+                "step protocol: each row must be a list".to_string(),
+            )),
+        })
+        .collect()
+}
+
+fn step_batch(steps: &mut impl Steps, sql: &str) -> Result<()> {
+    steps
+        .step(serde_json::json!({"step": "batch", "sql": sql}), "done")
+        .map(|_| ())
+}
+
+fn step_in_transaction(steps: &mut impl Steps) -> Result<bool> {
+    let value = steps.step(
+        serde_json::json!({"step": "in_transaction"}),
+        "in_transaction",
+    )?;
+    Ok(crate::python::python_bool(&value))
+}
+
+impl<R: std::io::BufRead, W: std::io::Write> Steps for StepSession<R, W> {
+    fn step(&mut self, request: Value, key: &str) -> Result<Value> {
+        StepSession::step(self, request, key)
+    }
+}
+
 impl<R: std::io::BufRead, W: std::io::Write> Session for StepSession<R, W> {
     fn query(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
-        let rows = self.step(
-            serde_json::json!({"step": "query", "sql": sql, "parameters": parameters}),
-            "rows",
-        )?;
-        let Value::Array(rows) = rows else {
-            return Err(Error::SqlMigrationError(
-                "step protocol: 'rows' must be a list".to_string(),
-            ));
-        };
-        rows.into_iter()
-            .map(|row| match row {
-                Value::Array(values) => Ok(values),
-                _ => Err(Error::SqlMigrationError(
-                    "step protocol: each row must be a list".to_string(),
-                )),
-            })
-            .collect()
+        step_query(self, sql, parameters)
     }
 
     fn batch(&mut self, sql: &str) -> Result<()> {
-        self.step(serde_json::json!({"step": "batch", "sql": sql}), "done")
-            .map(|_| ())
+        step_batch(self, sql)
     }
 
     fn in_transaction(&mut self) -> Result<bool> {
-        let value = self.step(
-            serde_json::json!({"step": "in_transaction"}),
-            "in_transaction",
-        )?;
-        Ok(crate::python::python_bool(&value))
+        step_in_transaction(self)
+    }
+}
+
+/// The step protocol on channels: the caller runs in the same process, on
+/// another thread (the Node.js binding).
+///
+/// The engine sends each step on `steps` and waits for the reply on
+/// `replies`. The steps and replies are those of `StepSession`.
+pub struct ChannelSession {
+    steps: std::sync::mpsc::Sender<Value>,
+    replies: std::sync::mpsc::Receiver<Value>,
+}
+
+impl ChannelSession {
+    pub fn new(
+        steps: std::sync::mpsc::Sender<Value>,
+        replies: std::sync::mpsc::Receiver<Value>,
+    ) -> Self {
+        ChannelSession { steps, replies }
+    }
+}
+
+impl Steps for ChannelSession {
+    fn step(&mut self, request: Value, key: &str) -> Result<Value> {
+        let closed =
+            || Error::SqlMigrationError("step protocol: the caller closed the session".to_string());
+        self.steps.send(request).map_err(|_| closed())?;
+        let reply = self.replies.recv().map_err(|_| closed())?;
+        reply_value(&reply, key)
+    }
+}
+
+impl Session for ChannelSession {
+    fn query(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        step_query(self, sql, parameters)
+    }
+
+    fn batch(&mut self, sql: &str) -> Result<()> {
+        step_batch(self, sql)
+    }
+
+    fn in_transaction(&mut self) -> Result<bool> {
+        step_in_transaction(self)
     }
 }

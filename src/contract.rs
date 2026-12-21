@@ -27,7 +27,8 @@
 //! `type` is the name of the Python exception class (`StaleMigrationPlan`,
 //! `UnsupportedMigration`, `SqlValidationError`, `MigrationExecutionError`,
 //! `SqlMigrationError`, ...) or `ContractError` for a request outside the
-//! contract. Validation errors add `errors`; execution errors add `phase`,
+//! contract. Validation errors add `errors`; connection errors add `dbname`
+//! and `original_error`; execution errors add `phase`, `original_error`,
 //! `rolled_back` and `partial_state_possible`.
 
 use crate::database::Database;
@@ -47,15 +48,21 @@ pub fn error_response(error: &Error) -> Value {
         Error::SqlMigrationError(_) => ("SqlMigrationError", json!({})),
         Error::NonExistingDbException(_) => ("NonExistingDbException", json!({})),
         Error::SqlValidationError { errors } => ("SqlValidationError", json!({"errors": errors})),
-        Error::SqlConnectionException { .. } => ("SqlConnectionException", json!({})),
+        Error::SqlConnectionException {
+            dbname,
+            original_error,
+        } => (
+            "SqlConnectionException",
+            json!({"dbname": dbname, "original_error": original_error}),
+        ),
         Error::MigrationExecutionError {
             phase,
+            original_error,
             rolled_back,
             partial_state_possible,
-            ..
         } => (
             "MigrationExecutionError",
-            json!({"phase": phase, "rolled_back": rolled_back,
+            json!({"phase": phase, "original_error": original_error, "rolled_back": rolled_back,
                    "partial_state_possible": partial_state_possible}),
         ),
         Error::StaleMigrationPlan(_) => ("StaleMigrationPlan", json!({})),
@@ -130,6 +137,50 @@ pub fn handle(db: &mut dyn Database, request: &Value) -> Value {
     };
     match result {
         Ok(result) => json!({"contract": CONTRACT, "ok": true, "op": op, "result": result}),
+        Err(error) => error_response(&error),
+    }
+}
+
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()
+        .map(|items| items.iter().map(crate::python::python_str).collect())
+}
+
+/// Run one job of a binding and return the response of its request.
+///
+/// Job keys: `backend` (the Python `implementation`), `connection` (the
+/// connection parameters), `application_schemas`, `read_only_schemas`,
+/// `tenant_schemas` and `request`, a request of the contract. Without
+/// `session` the engine opens its own connections, as Python does; with
+/// `session` every statement runs on the connection of the caller.
+pub fn run_job(job: &Value, session: Option<crate::session::SharedSession>) -> Value {
+    let backend = job["backend"].as_str().unwrap_or_default();
+    let connection = job["connection"].as_object().cloned().unwrap_or_default();
+    let (application, read_only, tenant) = (
+        strings(&job["application_schemas"]),
+        strings(&job["read_only_schemas"]),
+        strings(&job["tenant_schemas"]),
+    );
+    let database = match session {
+        Some(session) => crate::adapters::database_for_session(
+            backend,
+            connection,
+            application,
+            read_only,
+            tenant,
+            session,
+        ),
+        None => {
+            crate::adapters::database_for(backend, connection, application, read_only, tenant, None)
+        }
+    };
+    match database {
+        Ok(mut database) => {
+            let response = handle(&mut *database, &job["request"]);
+            database.close_connection();
+            response
+        }
         Err(error) => error_response(&error),
     }
 }

@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "asqueel-migration-engine"
+version = "0.5.0"
+description = "Rust engine of asqueel-migration: select it with database_for(..., engine='rust')"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[tool.maturin]
+python-source = "python"
+module-name = "asqueel_migration_engine._engine"
+features = ["pyo3/extension-module"]

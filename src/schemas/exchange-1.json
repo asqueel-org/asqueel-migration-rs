@@ -8,7 +8,7 @@
       "properties": {
         "contract": {"const": "asqueel-migration/1"},
         "op": {"enum": ["catalog", "migration_plan", "migrate"]},
-        "structure": {"type": "object"},
+        "structure": {"type": ["object", "string", "null"]},
         "options": {
           "type": "object",
           "properties": {
@@ -36,6 +36,8 @@
         "message": {"type": "string"},
         "errors": {"type": "array", "items": {"type": "string"}},
         "phase": {"type": "string"},
+        "dbname": {"type": "string"},
+        "original_error": {"type": "string"},
         "rolled_back": {"type": "boolean"},
         "partial_state_possible": {"type": "boolean"}
       },

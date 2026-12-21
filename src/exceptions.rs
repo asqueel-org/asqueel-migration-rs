@@ -93,9 +93,22 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Python `str()` of a psycopg error: the server message, then the DETAIL
+/// and HINT lines of libpq. The `LINE n:` context of libpq has no
+/// counterpart in the Rust driver.
 impl From<postgres::Error> for Error {
     fn from(error: postgres::Error) -> Self {
-        Error::SqlMigrationError(error.to_string())
+        let Some(db_error) = error.as_db_error() else {
+            return Error::SqlMigrationError(error.to_string());
+        };
+        let mut text = db_error.message().to_string();
+        if let Some(detail) = db_error.detail() {
+            text.push_str(&format!("\nDETAIL:  {detail}"));
+        }
+        if let Some(hint) = db_error.hint() {
+            text.push_str(&format!("\nHINT:  {hint}"));
+        }
+        Error::SqlMigrationError(text)
     }
 }
 

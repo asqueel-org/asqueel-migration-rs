@@ -1,0 +1,19 @@
+[package]
+name = "asqueel-migration-engine-node"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Node.js binding of the Rust engine of asqueel-migration"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+asqueel-migration = { path = "../.." }
+napi = { version = "3.17.0", default-features = false, features = ["napi6"] }
+napi-derive = "3.8.0"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+napi-build = "2.7.0"

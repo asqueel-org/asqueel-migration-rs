@@ -77,6 +77,17 @@ cargo run -- check < job.json
 
 `python.rs` gives the Python meaning of the built-in operations that the reference uses: truth value, `==`, `defaultdict` access, `str.format` and `json.dumps(sort_keys=True)`. The Python mixins of `SqlMigrator` become `impl` blocks of one struct. The XML producer and the editor service are not part of the migrator and are not ported.
 
+## Bindings
+
+The engine runs one request of the contract `asqueel-migration/1` (`contract::run_job`). Two bindings expose it. They are workspace members and are not published to crates.io.
+
+| Binding | Folder | Package | Built with |
+| --- | --- | --- | --- |
+| Python | `bindings/python` | `asqueel-migration-engine` on PyPI | PyO3, maturin (`abi3`, Python 3.10+) |
+| Node.js and Bun | `bindings/node` | `asqueel-migration-engine` on npm | napi-rs |
+
+The callers select the engine explicitly: `database_for(..., engine="rust")` in asqueel-migration, `databaseFor(..., {engine: 'rust'})` in asqueel-js. A caller connection goes through the step protocol of `session.rs`: `PySession` calls the Python connection; `ChannelSession` sends each step to JavaScript. Each folder has a README and an example.
+
 ## Parity tests
 
 The parity scripts run the Python reference and the Rust port on the same databases. They need a Python environment with `asqueel-migration[postgresql]` 0.4.0. Build the test harness first:
@@ -108,4 +119,18 @@ python parity.py
 python conversions.py
 python backups.py
 cargo test
+```
+
+### Engine and binding parity
+
+These scripts need the branch `feat/rust-engine` of asqueel-migration on the import path and the Python binding installed (`maturin develop` in `bindings/python`).
+
+- `tests/engine_parity.py` runs each step with `database_for(engine="python")` and `database_for(engine="rust")` on restored copies of the same database. It covers composite foreign keys with an optional parent and ON UPDATE CASCADE, NULL and Unicode data, refused data loss, reviewed and stale plans, the empty second plan, partial MySQL DDL, two concurrent migrations, PostgreSQL lock waits, caller connections and the engine selection errors. Give the backends as arguments: `sqlite duckdb postgres mysql mssql`.
+- `tests/binding_parity.py` runs the same steps through the Python engine, the Rust engine from Python (own and caller connections), asqueel-js in Node.js (own and caller connections) and asqueel-js in Bun (caller connection), on SQLite and PostgreSQL. Set `ASQUEEL_JS` to an asqueel-js checkout with `asqueel-migration-engine` in its `node_modules`.
+- `tests/asqueel_postgres.py` runs the PostgreSQL tests of Asqueel on a disposable cluster, once with each engine. `tests/asqueel_plugin/asqueel_rust_engine.py` is the pytest plugin that selects the Rust engine for every `database_for` call of Asqueel.
+
+```sh
+cd tests
+LC_ALL=en_US.UTF-8 python engine_parity.py sqlite duckdb postgres mysql mssql
+LC_ALL=en_US.UTF-8 python binding_parity.py
 ```
