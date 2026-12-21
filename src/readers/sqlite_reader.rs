@@ -7,6 +7,7 @@
 
 use crate::exceptions::{Error, Result};
 use crate::readers::base_reader::{BaseReader, BaseReaderFields, TableMap};
+use crate::session::SharedSession;
 use crate::sql::quote_identifier;
 use fancy_regex::Regex;
 use indexmap::IndexMap;
@@ -98,6 +99,8 @@ pub struct SqliteReader<'a> {
     lent: bool,
     connected: bool,
     pub schema_files: IndexMap<String, String>,
+    /// The caller session: every query goes through it.
+    session: Option<SharedSession>,
 }
 
 impl<'a> SqliteReader<'a> {
@@ -114,6 +117,25 @@ impl<'a> SqliteReader<'a> {
             lent: false,
             connected: false,
             schema_files: schemas,
+            session: None,
+        }
+    }
+
+    /// A reader on the caller session. The caller has attached the schemas.
+    pub fn with_session(
+        connection_params: Map<String, Value>,
+        schemas: IndexMap<String, String>,
+        session: SharedSession,
+    ) -> Self {
+        SqliteReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: None,
+            borrowed: None,
+            lent: false,
+            connected: false,
+            schema_files: schemas,
+            session: Some(session),
         }
     }
 
@@ -132,6 +154,7 @@ impl<'a> SqliteReader<'a> {
             lent: true,
             connected: false,
             schema_files: schemas,
+            session: None,
         }
     }
 
@@ -162,6 +185,9 @@ impl<'a> SqliteReader<'a> {
     }
 
     fn fetch(&self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        if let Some(session) = &self.session {
+            return session.borrow_mut().query(sql, params);
+        }
         sqlite_fetchall(self.connection()?, sql, params)
     }
 
@@ -615,7 +641,7 @@ impl BaseReader for SqliteReader<'_> {
     }
 
     fn connect(&mut self) -> Result<()> {
-        if self.borrowed.is_some() || self.lent {
+        if self.borrowed.is_some() || self.lent || self.session.is_some() {
             self.connected = true;
             return Ok(());
         }

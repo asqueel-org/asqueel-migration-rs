@@ -6,6 +6,7 @@
 use crate::adapters::pg_adapter::make_conninfo;
 use crate::exceptions::{Error, Result};
 use crate::readers::base_reader::{BaseReader, BaseReaderFields, Programs, TableMap};
+use crate::session::SharedSession;
 use crate::sql::quote_identifier;
 use crate::structures::{new_function_item, new_schema_item, new_trigger_item};
 use postgres::types::{FromSql, Kind, ToSql, Type};
@@ -357,6 +358,8 @@ pub struct PgReader {
     /// Python `_borrowed is not None`: `conn` belongs to the caller and
     /// `connect` and `close` keep it.
     borrowed: bool,
+    /// The caller session: every query goes through it, `conn` stays empty.
+    session: Option<SharedSession>,
 }
 
 impl PgReader {
@@ -366,6 +369,18 @@ impl PgReader {
             connection_params,
             conn: None,
             borrowed: false,
+            session: None,
+        }
+    }
+
+    /// A reader on the caller session.
+    pub fn with_session(connection_params: Map<String, Value>, session: SharedSession) -> Self {
+        PgReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: None,
+            borrowed: true,
+            session: Some(session),
         }
     }
 
@@ -378,6 +393,7 @@ impl PgReader {
             connection_params,
             conn: Some(connection),
             borrowed: true,
+            session: None,
         }
     }
 
@@ -402,6 +418,12 @@ impl PgReader {
     }
 
     fn fetch(&mut self, sql: &str, params: Option<&[String]>) -> Result<Vec<Vec<Value>>> {
+        if let Some(session) = &self.session {
+            let parameters: Vec<Value> = params
+                .map(|schemas| vec![json!(schemas)])
+                .unwrap_or_default();
+            return session.borrow_mut().query(sql, &parameters);
+        }
         let conn = self
             .conn
             .as_mut()
@@ -701,6 +723,30 @@ impl BaseReader for PgReader {
     /// The query uses the text format of psycopg: `regrole` and
     /// `regprocedure` read as their names, not as their OIDs.
     fn fetch_event_triggers(&mut self) -> Result<Map<String, Value>> {
+        if self.session.is_some() {
+            // The session gives the text format of the driver of the caller.
+            let mut event_triggers = Map::new();
+            for row in self.fetch(EVENT_TRIGGERS_SQL, None)? {
+                let cell = |index: usize| row.get(index).cloned().unwrap_or(Value::Null);
+                let event_tags = match row.get(6) {
+                    Some(Value::Array(items)) => Value::Array(items.clone()),
+                    Some(Value::String(text)) => text_array(text),
+                    _ => json!([]),
+                };
+                event_triggers.insert(
+                    text(&cell(0)),
+                    json!({
+                        "event": cell(1),
+                        "owner": cell(2),
+                        "description": cell(3),
+                        "function_name": cell(4),
+                        "enabled_state": cell(5),
+                        "event_tags": event_tags,
+                    }),
+                );
+            }
+            return Ok(event_triggers);
+        }
         let conn = self
             .conn
             .as_mut()

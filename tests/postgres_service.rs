@@ -293,3 +293,57 @@ fn low_level_zero_loss_plan_rechecks_late_writes() {
     );
     db.close_connection();
 }
+
+/// The caller session: the migration runs in a savepoint of the caller's
+/// transaction, on the caller's connection, and the caller's rollback undoes it.
+#[test]
+fn migrate_inside_the_caller_transaction() {
+    use asqueel_migration::session::PgClientSession;
+    use asqueel_migration::{database_for_session, migrate, SharedSession};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let Some(pg) = Pg::new("session") else {
+        return;
+    };
+    let session = Rc::new(RefCell::new(PgClientSession::new(pg.other())));
+    session.borrow_mut().begin().unwrap();
+    session
+        .borrow_mut()
+        .client
+        .batch_execute("CREATE TEMP TABLE scratch (v text); INSERT INTO scratch VALUES ('kept')")
+        .unwrap();
+    let shared: SharedSession = session.clone();
+    let mut database = database_for_session(
+        "postgres",
+        pg.params(),
+        Some(vec!["app".into()]),
+        None,
+        None,
+        shared,
+    )
+    .unwrap();
+    let result = migrate(
+        &mut *database,
+        &model("T", &["items", "extra"]),
+        None,
+        false,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(result["remaining"]["empty"], json!(true));
+    let kept: String = session
+        .borrow_mut()
+        .client
+        .query_one("SELECT v FROM scratch", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, "kept");
+    session.borrow_mut().rollback().unwrap();
+    assert_eq!(
+        pg.first_text("SELECT to_regclass('app.extra')::text"),
+        None,
+        "the caller rollback undoes the migration"
+    );
+}

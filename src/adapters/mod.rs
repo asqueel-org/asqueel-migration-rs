@@ -81,3 +81,36 @@ pub fn database_for<'a>(
         )?)),
     }
 }
+
+/// The database facade of `implementation` on a caller session. Every read,
+/// lock, check and DDL statement runs on `session`; the engine opens no
+/// other connection. PostgreSQL and SQLite accept a session.
+pub fn database_for_session(
+    implementation: &str,
+    connection_params: Map<String, Value>,
+    application_schemas: Option<Vec<String>>,
+    read_only_schemas: Option<Vec<String>>,
+    tenant_schemas: Option<Vec<String>>,
+    session: crate::session::SharedSession,
+) -> Result<Box<dyn Database>> {
+    let name = implementation.split(':').next().unwrap_or_default();
+    match name {
+        "postgres" | "postgres3" => Ok(Box::new(PgDatabase::with_session(
+            connection_params,
+            application_schemas,
+            read_only_schemas,
+            tenant_schemas,
+            session,
+        )?)),
+        "sqlite" => Ok(Box::new(SqliteDatabase::with_session(
+            connection_params,
+            application_schemas,
+            read_only_schemas,
+            tenant_schemas,
+            session,
+        )?)),
+        _ => Err(Error::SqlMigrationError(format!(
+            "Only PostgreSQL and SQLite migrate through a caller session, not {implementation}"
+        ))),
+    }
+}

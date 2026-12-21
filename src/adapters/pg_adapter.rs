@@ -6,6 +6,7 @@ use crate::exceptions::{Error, Result};
 use crate::python::python_str;
 use crate::readers::pg_reader::{psycopg_connect, row_values};
 use crate::readers::{BaseReader, PgReader};
+use crate::session::{in_scope, not_on_session, SessionScope, SharedSession};
 use crate::writers::{BaseWriter, PgWriter};
 use postgres::Client;
 use serde_json::{Map, Value};
@@ -56,6 +57,10 @@ pub struct PgAdapter {
     /// Python: the connection that `conversion_transaction` yields, inside
     /// the reader that `conversion_reader` returns for it.
     conversion: Option<PgReader>,
+    /// The caller session. With a session the adapter opens no connection.
+    session: Option<SharedSession>,
+    /// The scope of the open conversion transaction on the session.
+    scope: Option<SessionScope>,
 }
 
 impl PgAdapter {
@@ -66,7 +71,14 @@ impl PgAdapter {
             writer: PgWriter,
             reader: None,
             conversion: None,
+            session: None,
+            scope: None,
         }
+    }
+
+    /// The caller session, or the error of an operation it cannot run.
+    fn session(&self) -> Option<SharedSession> {
+        self.session.clone()
     }
 
     fn conversion_connection(&mut self) -> Result<&mut Client> {
@@ -105,7 +117,11 @@ impl BaseAdapter for PgAdapter {
 
     fn reader(&mut self) -> &mut dyn BaseReader {
         let params = database_connection_params(&self.database_params, false);
-        self.reader.get_or_insert_with(|| PgReader::new(params))
+        let session = self.session();
+        self.reader.get_or_insert_with(|| match session {
+            Some(session) => PgReader::with_session(params, session),
+            None => PgReader::new(params),
+        })
     }
 
     fn has_conversion_transaction(&self) -> bool {
@@ -114,9 +130,31 @@ impl BaseAdapter for PgAdapter {
 
     /// Keep the conversion checks and DDL in one transaction on a private connection.
     fn conversion_transaction(&mut self, tables: &[TableKey]) -> Result<()> {
-        let mut conn = self.connect(false)?;
         let mut sorted: Vec<&TableKey> = tables.iter().collect();
         sorted.sort();
+        if let Some(session) = self.session() {
+            // The same session: a savepoint inside a transaction of the caller.
+            let scope = SessionScope::begin(&session, "BEGIN")?;
+            let locked = (|| -> Result<()> {
+                for (schema, table) in &sorted {
+                    session.borrow_mut().batch(&format!(
+                        "LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE",
+                        self.adapt_sql_name(schema),
+                        self.adapt_sql_name(table)
+                    ))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = locked {
+                let _ = scope.end(&session, false);
+                return Err(error);
+            }
+            let params = database_connection_params(&self.database_params, false);
+            self.conversion = Some(PgReader::with_session(params, session));
+            self.scope = Some(scope);
+            return Ok(());
+        }
+        let mut conn = self.connect(false)?;
         let locked = (|| -> Result<()> {
             // psycopg opens the transaction at the first statement.
             conn.batch_execute("BEGIN")?;
@@ -140,6 +178,15 @@ impl BaseAdapter for PgAdapter {
     }
 
     fn end_conversion_transaction(&mut self, success: bool) -> Result<()> {
+        if let Some(session) = self.session() {
+            self.conversion = None;
+            let Some(scope) = self.scope.take() else {
+                return Err(Error::SqlMigrationError(
+                    "no conversion transaction is open".to_string(),
+                ));
+            };
+            return scope.end(&session, success);
+        }
         let Some(mut conn) = self.conversion.take().and_then(PgReader::into_connection) else {
             return Err(Error::SqlMigrationError(
                 "no conversion transaction is open".to_string(),
@@ -152,7 +199,10 @@ impl BaseAdapter for PgAdapter {
         result
     }
 
-    fn conversion_execute(&mut self, sql: &str, _parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+    fn conversion_execute(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        if let Some(session) = self.session() {
+            return session.borrow_mut().query(sql, parameters);
+        }
         let rows = self.conversion_connection()?.query(sql, &[])?;
         rows.iter().map(row_values).collect()
     }
@@ -167,6 +217,9 @@ impl BaseAdapter for PgAdapter {
     }
 
     fn execute_conversion_ddl(&mut self, sql: &str) -> Result<()> {
+        if let Some(session) = self.session() {
+            return session.borrow_mut().batch(sql);
+        }
         self.conversion_connection()?.batch_execute(sql)?;
         Ok(())
     }
@@ -217,6 +270,14 @@ impl BaseAdapter for PgAdapter {
     }
 
     fn execute(&mut self, sql: &str, auto_commit: bool, manager: bool) -> Result<()> {
+        if let Some(session) = self.session() {
+            if manager {
+                return Err(not_on_session("create the database"));
+            }
+            // Without atomic DDL the caller asks for autocommit; PostgreSQL
+            // DDL is transactional, so the session runs it in a scope too.
+            return in_scope(&session, "BEGIN", || session.borrow_mut().batch(sql));
+        }
         let mut connection = self.connect(manager)?;
         let autocommit = auto_commit || manager;
         let result = if autocommit {
@@ -244,6 +305,9 @@ pub struct PgDatabase {
     /// psycopg opens a transaction at the first statement of a connection
     /// that is not in autocommit mode; `commit` ends it.
     in_transaction: bool,
+    /// The caller session: `execute` runs on it, `commit` leaves its
+    /// transaction to the caller.
+    session: Option<SharedSession>,
 }
 
 impl PgDatabase {
@@ -268,7 +332,28 @@ impl PgDatabase {
             adapter,
             connection: None,
             in_transaction: false,
+            session: None,
         })
+    }
+
+    /// A database on the caller session. Every read, lock, check and DDL
+    /// statement runs on `session`; no other connection opens.
+    pub fn with_session(
+        connection_params: Map<String, Value>,
+        application_schemas: Option<Vec<String>>,
+        read_only_schemas: Option<Vec<String>>,
+        tenant_schemas: Option<Vec<String>>,
+        session: SharedSession,
+    ) -> Result<Self> {
+        let mut database = Self::new(
+            connection_params,
+            application_schemas,
+            read_only_schemas,
+            tenant_schemas,
+        )?;
+        database.adapter.session = Some(session.clone());
+        database.session = Some(session);
+        Ok(database)
     }
 
     pub fn startup(&mut self) -> Result<()> {
@@ -297,7 +382,10 @@ impl Database for PgDatabase {
         database_connection_params(&self.connection_params, manager)
     }
 
-    fn execute(&mut self, sql: &str, _parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+    fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        if let Some(session) = &self.session {
+            return session.borrow_mut().query(sql, parameters);
+        }
         self.startup()?;
         let connection = self.connection.as_mut().expect("startup connected");
         if !self.in_transaction {
@@ -309,6 +397,9 @@ impl Database for PgDatabase {
     }
 
     fn commit(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            return Ok(());
+        }
         if let Some(connection) = self
             .connection
             .as_mut()
@@ -320,6 +411,10 @@ impl Database for PgDatabase {
             }
         }
         Ok(())
+    }
+
+    fn has_borrowed_connection(&self) -> bool {
+        self.session.is_some()
     }
 
     fn close_connection(&mut self) {
