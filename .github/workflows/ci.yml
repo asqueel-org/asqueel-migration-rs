@@ -9,12 +9,22 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  CXXFLAGS: "-g0"
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+      - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
+      - run: rustup update stable --no-self-update && rustc -V && cargo -V
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # The parity scripts in tests/ need Python, Node and Docker. They do not run here.
-      - run: cargo test
+      - run: cargo test --locked
+      - if: always()
+        run: bash .github/workflows/metrics.sh stop
