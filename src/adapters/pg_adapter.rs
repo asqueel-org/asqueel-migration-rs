@@ -203,7 +203,10 @@ impl BaseAdapter for PgAdapter {
         if let Some(session) = self.session() {
             return session.borrow_mut().query(sql, parameters);
         }
-        let rows = self.conversion_connection()?.query(sql, &[])?;
+        let rows = self
+            .conversion_connection()?
+            .query(sql, &[])
+            .map_err(|error| crate::driver_error::pg_error(error, sql))?;
         rows.iter().map(row_values).collect()
     }
 
@@ -220,7 +223,9 @@ impl BaseAdapter for PgAdapter {
         if let Some(session) = self.session() {
             return session.borrow_mut().batch(sql);
         }
-        self.conversion_connection()?.batch_execute(sql)?;
+        self.conversion_connection()?
+            .batch_execute(sql)
+            .map_err(|error| crate::driver_error::pg_error(error, sql))?;
         Ok(())
     }
 
@@ -281,11 +286,15 @@ impl BaseAdapter for PgAdapter {
         let mut connection = self.connect(manager)?;
         let autocommit = auto_commit || manager;
         let result = if autocommit {
-            connection.batch_execute(sql).map_err(Error::from)
+            connection
+                .batch_execute(sql)
+                .map_err(|error| crate::driver_error::pg_error(error, sql))
         } else {
             (|| -> Result<()> {
                 let mut transaction = connection.transaction()?;
-                transaction.batch_execute(sql)?;
+                transaction
+                    .batch_execute(sql)
+                    .map_err(|error| crate::driver_error::pg_error(error, sql))?;
                 transaction.commit()?;
                 Ok(())
             })()
@@ -392,7 +401,9 @@ impl Database for PgDatabase {
             connection.batch_execute("BEGIN")?;
             self.in_transaction = true;
         }
-        let rows = connection.query(sql, &[])?;
+        let rows = connection
+            .query(sql, &[])
+            .map_err(|error| crate::driver_error::pg_error(error, sql))?;
         rows.iter().map(row_values).collect()
     }
 

@@ -13,6 +13,10 @@
 //! - Parameters use the same encoding. PostgreSQL statements use `$1`
 //!   placeholders, SQLite statements use `?` placeholders.
 //!
+//! Replies: `{"rows": [...]}`, `{"done": true}`, `{"in_transaction": bool}`,
+//! or `{"error": text, "driver_error": {...}}` when the statement fails.
+//! `driver_error` is optional and has the fields of `DriverError::to_value`.
+//!
 //! Transactions: the engine never ends a transaction of the caller. When the
 //! session is inside a transaction, the engine works in the savepoint
 //! `asqueel_migration` and releases it, or rolls back to it on an error.
@@ -177,14 +181,19 @@ impl Session for PgClientSession {
             .iter()
             .map(|(value, kind)| (value.as_ref(), kind.clone()))
             .collect();
-        let rows = self.client.query_typed(sql, &typed)?;
+        let rows = self
+            .client
+            .query_typed(sql, &typed)
+            .map_err(|error| crate::driver_error::pg_error(error, sql))?;
         rows.iter()
             .map(crate::readers::pg_reader::row_values)
             .collect()
     }
 
     fn batch(&mut self, sql: &str) -> Result<()> {
-        self.client.batch_execute(sql)?;
+        self.client
+            .batch_execute(sql)
+            .map_err(|error| crate::driver_error::pg_error(error, sql))?;
         Ok(())
     }
 
@@ -275,6 +284,13 @@ trait Steps {
 /// The value of `key` in one reply of the caller.
 fn reply_value(reply: &Value, key: &str) -> Result<Value> {
     if let Some(message) = reply.get("error") {
+        // The caller adds `driver_error` with the fields of its driver exception.
+        if let Some(driver_error) = reply
+            .get("driver_error")
+            .and_then(crate::driver_error::DriverError::from_value)
+        {
+            return Err(driver_error.into());
+        }
         return Err(Error::SqlMigrationError(crate::python::python_str(message)));
     }
     reply.get(key).cloned().ok_or_else(|| {

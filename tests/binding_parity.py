@@ -2,7 +2,7 @@
 
 Run with the asqueel-migration branch `feat/rust-engine` on the import path,
 the Python binding installed, and an asqueel-js checkout (environment
-variable ASQUEEL_JS) with `asqueel-migration-engine` in its node_modules.
+variable ASQUEEL_JS) with `@asqueel/asqueel-migration-engine` in its node_modules.
 
 Each step runs once per caller, each time on a restored copy of the same
 database. The reference is the Python engine. Every other caller must give
@@ -68,11 +68,15 @@ CALLERS = {
 
 
 def normal(result):
-    """Results as JSON; Python's `attributes` keep only keys the error has."""
+    """Results as JSON; Python's `attributes` keep only keys the error has, driver errors drop `args`."""
     result = json.loads(json.dumps(result))
     if "error" in result:
         result["attributes"] = {key: value for key, value in result.get("attributes", {}).items()
                                 if value is not None}
+        # The Python args tuple has no JavaScript counterpart.
+        for key in ("driver", "original_error"):
+            if isinstance(result.get(key), dict):
+                result[key].pop("args")
     return result
 
 

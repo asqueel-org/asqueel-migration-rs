@@ -84,7 +84,7 @@ The engine runs one request of the contract `asqueel-migration/1` (`contract::ru
 | Binding | Folder | Package | Built with |
 | --- | --- | --- | --- |
 | Python | `bindings/python` | `asqueel-migration-engine` on PyPI | PyO3, maturin (`abi3`, Python 3.10+) |
-| Node.js and Bun | `bindings/node` | `asqueel-migration-engine` on npm | napi-rs |
+| Node.js and Bun | `bindings/node` | `@asqueel/asqueel-migration-engine` on npm | napi-rs |
 
 The callers select the engine explicitly: `database_for(..., engine="rust")` in asqueel-migration, `databaseFor(..., {engine: 'rust'})` in asqueel-js. A caller connection goes through the step protocol of `session.rs`: `PySession` calls the Python connection; `ChannelSession` sends each step to JavaScript. Each folder has a README and an example.
 
@@ -126,7 +126,7 @@ cargo test
 These scripts need the branch `feat/rust-engine` of asqueel-migration on the import path and the Python binding installed (`maturin develop` in `bindings/python`).
 
 - `tests/engine_parity.py` runs each step with `database_for(engine="python")` and `database_for(engine="rust")` on restored copies of the same database. It covers composite foreign keys with an optional parent and ON UPDATE CASCADE, NULL and Unicode data, refused data loss, reviewed and stale plans, the empty second plan, partial MySQL DDL, two concurrent migrations, PostgreSQL lock waits, caller connections and the engine selection errors. Give the backends as arguments: `sqlite duckdb postgres mysql mssql`.
-- `tests/binding_parity.py` runs the same steps through the Python engine, the Rust engine from Python (own and caller connections), asqueel-js in Node.js (own and caller connections) and asqueel-js in Bun (caller connection), on SQLite and PostgreSQL. Set `ASQUEEL_JS` to an asqueel-js checkout with `asqueel-migration-engine` in its `node_modules`.
+- `tests/binding_parity.py` runs the same steps through the Python engine, the Rust engine from Python (own and caller connections), asqueel-js in Node.js (own and caller connections) and asqueel-js in Bun (caller connection), on SQLite and PostgreSQL. Set `ASQUEEL_JS` to an asqueel-js checkout with `@asqueel/asqueel-migration-engine` in its `node_modules`.
 - `tests/asqueel_postgres.py` runs the PostgreSQL tests of Asqueel on a disposable cluster, once with each engine. `tests/asqueel_plugin/asqueel_rust_engine.py` is the pytest plugin that selects the Rust engine for every `database_for` call of Asqueel.
 
 ```sh

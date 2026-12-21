@@ -30,6 +30,13 @@
 //! contract. Validation errors add `errors`; connection errors add `dbname`
 //! and `original_error`; execution errors add `phase`, `original_error`,
 //! `rolled_back` and `partial_state_possible`.
+//!
+//! `DriverError` is the exception of a database driver, which the Python
+//! engine lets go to the caller. It adds `driver_error`: `driver` (the Python
+//! module), `class`, `message` (its `str()`), and `sqlstate`, `code` and
+//! `diag` when the driver gives them. An execution error caused by a driver
+//! error adds the same `driver_error`. The caller raises the exception of
+//! the Python driver again from it (see `driver_error.rs`).
 
 use crate::database::Database;
 use crate::exceptions::Error;
@@ -58,12 +65,21 @@ pub fn error_response(error: &Error) -> Value {
         Error::MigrationExecutionError {
             phase,
             original_error,
+            original,
             rolled_back,
             partial_state_possible,
-        } => (
-            "MigrationExecutionError",
-            json!({"phase": phase, "original_error": original_error, "rolled_back": rolled_back,
-                   "partial_state_possible": partial_state_possible}),
+        } => {
+            let mut details = json!({"phase": phase, "original_error": original_error,
+                                     "rolled_back": rolled_back,
+                                     "partial_state_possible": partial_state_possible});
+            if let Some(driver_error) = original {
+                details["driver_error"] = driver_error.to_value();
+            }
+            ("MigrationExecutionError", details)
+        }
+        Error::DriverError(driver_error) => (
+            "DriverError",
+            json!({"driver_error": driver_error.to_value()}),
         ),
         Error::StaleMigrationPlan(_) => ("StaleMigrationPlan", json!({})),
         Error::UnsupportedMigration(_) => ("UnsupportedMigration", json!({})),

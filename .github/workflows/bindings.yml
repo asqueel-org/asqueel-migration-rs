@@ -1,0 +1,136 @@
+name: Bindings
+
+# Build the Python wheel and the Node.js addon on the supported platforms,
+# then install each artifact in a new environment and run its smoke test.
+# Supported platforms: macOS arm64 and Linux x86_64. This workflow publishes
+# nothing; release builds come from the same jobs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            manylinux: "off"
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            # DuckDB 2.0 needs a C++17 compiler: manylinux_2_28 has GCC 14.
+            manylinux: "2_28"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: bindings/python/dist/*.whl
+
+  python-smoke:
+    needs: python-wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+        python: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+      - name: Install the wheel in a new environment and run the smoke test
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" -I "$GITHUB_WORKSPACE/bindings/python/example/smoke.py"
+
+  node-addon:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: darwin-arm64
+          # Ubuntu 22.04 has glibc 2.35: the addon loads on that glibc and later.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64-gnu
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx napi build --platform --release --target ${{ matrix.target }}
+      - name: Check that the addon loads
+        run: node -e "require('./index.js')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: addon-${{ matrix.platform }}
+          path: bindings/node/asqueel-migration-engine.${{ matrix.platform }}.node
+
+  node-smoke:
+    needs: node-addon
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: addon-${{ matrix.platform }}
+          path: bindings/node/npm/${{ matrix.platform }}
+      - name: Pack the main and the platform package, install them in a new project
+        working-directory: bindings/node
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          (cd npm/${{ matrix.platform }} && npm pack --pack-destination "$RUNNER_TEMP")
+          mkdir "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project" && npm init -y
+          npm install "$RUNNER_TEMP"/asqueel-asqueel-migration-engine-*.tgz
+          cp "$GITHUB_WORKSPACE/bindings/node/example/smoke.mjs" .
+      - name: Smoke test in Node.js
+        working-directory: ${{ runner.temp }}/project
+        run: node smoke.mjs
+      - name: Smoke test in Bun
+        working-directory: ${{ runner.temp }}/project
+        run: bun smoke.mjs

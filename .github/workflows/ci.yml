@@ -15,6 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       # The parity scripts in tests/ need Python, Node and Docker. They do not run here.
       - run: cargo test

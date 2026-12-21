@@ -7,6 +7,7 @@
 //! statement on the connection of the caller through it.
 
 use asqueel_migration::contract::{run_job, CONTRACT};
+use asqueel_migration::driver_error::DriverError;
 use asqueel_migration::session::{Session, SESSION_CONTRACT};
 use asqueel_migration::{Error, Result, SharedSession};
 use pyo3::prelude::*;
@@ -30,8 +31,56 @@ impl PySession {
         self.session
             .bind(py)
             .call_method1(name, args)
-            .map_err(|error| Error::SqlMigrationError(error.value(py).to_string()))
+            .map_err(|error| driver_error(py, &error))
     }
+}
+
+/// The driver error of an exception of the caller's connection: the Python
+/// module and class, `str()`, `sqlstate` (psycopg), `sqlite_errorcode`
+/// (sqlite3) and the psycopg diagnostic fields.
+fn driver_error(py: Python<'_>, error: &PyErr) -> Error {
+    let value = error.value(py);
+    let kind = value.get_type();
+    let text = |object: &Bound<'_, PyAny>, name: &str| -> Option<String> {
+        object
+            .getattr(name)
+            .ok()
+            .filter(|attribute| !attribute.is_none())
+            .and_then(|attribute| attribute.extract::<String>().ok())
+    };
+    let module = text(kind.as_any(), "__module__").unwrap_or_default();
+    let mut driver_error = DriverError::new(
+        module.split('.').next().unwrap_or_default(),
+        &kind.name().map(|name| name.to_string()).unwrap_or_default(),
+        value.to_string(),
+    );
+    driver_error.sqlstate = text(value.as_any(), "sqlstate");
+    driver_error.code = value
+        .getattr("sqlite_errorcode")
+        .ok()
+        .and_then(|code| code.extract::<i64>().ok());
+    if let Ok(diag) = value.getattr("diag") {
+        for name in [
+            "severity",
+            "message_primary",
+            "message_detail",
+            "message_hint",
+            "statement_position",
+            "internal_position",
+            "internal_query",
+            "context",
+            "schema_name",
+            "table_name",
+            "column_name",
+            "datatype_name",
+            "constraint_name",
+        ] {
+            if let Some(field) = text(&diag, name) {
+                driver_error.diag.insert(name.into(), Value::from(field));
+            }
+        }
+    }
+    driver_error.into()
 }
 
 impl Session for PySession {

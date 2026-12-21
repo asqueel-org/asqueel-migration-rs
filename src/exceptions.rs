@@ -4,6 +4,7 @@
 //! Python `str()` of the exception. `ValueError` and `TypeError` are the
 //! Python built-in exceptions that the reference raises.
 
+use crate::driver_error::{pg_error, sqlite_error, DriverError};
 use std::fmt;
 
 #[derive(Debug)]
@@ -20,12 +21,16 @@ pub enum Error {
         original_error: String,
     },
     /// Python `MigrationExecutionError`: a migration phase failed.
+    /// `original` keeps the driver error that Python keeps in `original_error`.
     MigrationExecutionError {
         phase: String,
         original_error: String,
+        original: Option<Box<DriverError>>,
         rolled_back: bool,
         partial_state_possible: bool,
     },
+    /// The exception of a Python database driver (see `driver_error`).
+    DriverError(Box<DriverError>),
     /// Python `service.StaleMigrationPlan`.
     StaleMigrationPlan(String),
     /// Python `service.UnsupportedMigration`.
@@ -44,9 +49,14 @@ impl Error {
         rolled_back: bool,
         partial_state_possible: bool,
     ) -> Error {
+        let original = match original_error {
+            Error::DriverError(driver_error) => Some(driver_error.clone()),
+            _ => None,
+        };
         Error::MigrationExecutionError {
             phase: phase.to_string(),
             original_error: original_error.to_string(),
+            original,
             rolled_back,
             partial_state_possible,
         }
@@ -63,6 +73,7 @@ impl fmt::Display for Error {
             | Error::ValueError(message)
             | Error::TypeError(message) => write!(f, "{message}"),
             Error::SqlValidationError { errors } => write!(f, "{}", errors.join("\n")),
+            Error::DriverError(driver_error) => write!(f, "{}", driver_error.message),
             Error::SqlConnectionException {
                 dbname,
                 original_error,
@@ -72,6 +83,7 @@ impl fmt::Display for Error {
                 original_error,
                 rolled_back,
                 partial_state_possible,
+                ..
             } => {
                 let outcome = if *rolled_back && *partial_state_possible {
                     "DDL rolled back; separately created database remains"
@@ -93,28 +105,18 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Python `str()` of a psycopg error: the server message, then the DETAIL
-/// and HINT lines of libpq. The `LINE n:` context of libpq has no
-/// counterpart in the Rust driver.
+/// Python psycopg error (see `driver_error::pg_error`); without the query
+/// text the message has no `LINE` context.
 impl From<postgres::Error> for Error {
     fn from(error: postgres::Error) -> Self {
-        let Some(db_error) = error.as_db_error() else {
-            return Error::SqlMigrationError(error.to_string());
-        };
-        let mut text = db_error.message().to_string();
-        if let Some(detail) = db_error.detail() {
-            text.push_str(&format!("\nDETAIL:  {detail}"));
-        }
-        if let Some(hint) = db_error.hint() {
-            text.push_str(&format!("\nHINT:  {hint}"));
-        }
-        Error::SqlMigrationError(text)
+        pg_error(error, "")
     }
 }
 
+/// Python sqlite3 error (see `driver_error::sqlite_error`).
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
-        Error::SqlMigrationError(error.to_string())
+        sqlite_error(error)
     }
 }
 

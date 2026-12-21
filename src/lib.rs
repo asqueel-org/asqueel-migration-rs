@@ -11,6 +11,7 @@ pub mod conversion_checks;
 pub mod database;
 pub mod dictdiffer;
 pub mod diff_engine;
+pub mod driver_error;
 pub mod exceptions;
 pub mod executor;
 pub mod json_producer;

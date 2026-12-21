@@ -1,6 +1,6 @@
 // Migrate a SQLite file with the Rust engine, then on a connection of the caller.
 //
-// Install:  npm install @asqueel/asqueel-js asqueel-migration-engine
+// Install:  npm install @asqueel/asqueel-js @asqueel/asqueel-migration-engine
 // Run:      node migrate-sqlite.mjs   (or: bun migrate-sqlite.mjs)
 import {mkdtempSync} from 'node:fs';
 import {tmpdir} from 'node:os';

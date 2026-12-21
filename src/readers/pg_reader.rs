@@ -433,7 +433,9 @@ impl PgReader {
                 let schemas = schemas.to_vec();
                 conn.query_typed(sql, &[(&schemas as &(dyn ToSql + Sync), Type::TEXT_ARRAY)])?
             }
-            None => conn.query(sql, &[])?,
+            None => conn
+                .query(sql, &[])
+                .map_err(|error| crate::driver_error::pg_error(error, sql))?,
         };
         rows.iter().map(row_values).collect()
     }

@@ -24,6 +24,14 @@ The extra installs `asqueel-migration-engine` 0.5.x. asqueel-migration checks th
 - Without `connection`, the engine opens its own connections, as the Python engine does.
 - With `connection` (a `sqlite3` or `psycopg` connection), every statement runs on that connection. If the connection is in a transaction, the engine works in the savepoint `asqueel_migration` and does not commit. The engine refuses a SQLite table rebuild when foreign keys are on inside a transaction of the caller.
 
+## Platforms
+
+Wheels: macOS arm64 and Linux x86_64 (`manylinux_2_28`), one `abi3` wheel per platform for Python 3.10 and later. The workflow `.github/workflows/bindings.yml` builds each wheel, installs it in a new environment and runs `example/smoke.py`.
+
+## Database errors
+
+A database error raises the exception of the Python driver, as with the Python engine: the same class, `str()` text (with the `LINE` context of libpq for PostgreSQL), SQLSTATE or error number. An error of a caller's connection raises the exception object of that connection.
+
 ## Build from source
 
 ```bash

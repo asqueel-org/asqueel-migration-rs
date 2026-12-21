@@ -39,7 +39,19 @@
         "dbname": {"type": "string"},
         "original_error": {"type": "string"},
         "rolled_back": {"type": "boolean"},
-        "partial_state_possible": {"type": "boolean"}
+        "partial_state_possible": {"type": "boolean"},
+        "driver_error": {
+          "type": "object",
+          "properties": {
+            "driver": {"type": "string"},
+            "class": {"type": "string"},
+            "message": {"type": "string"},
+            "sqlstate": {"type": "string"},
+            "code": {"type": "integer"},
+            "diag": {"type": "object"}
+          },
+          "required": ["driver", "class", "message"]
+        }
       },
       "required": ["type", "message"]
     },

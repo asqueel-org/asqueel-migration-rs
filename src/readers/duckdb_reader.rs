@@ -136,8 +136,9 @@ pub fn duckdb_fetchall(
     Ok(result)
 }
 
+/// Python duckdb error (see `driver_error::duckdb_driver_error`).
 pub fn duckdb_error(error: duckdb::Error) -> Error {
-    Error::SqlMigrationError(error.to_string())
+    crate::driver_error::duckdb_driver_error(error.to_string())
 }
 
 pub struct DuckdbReader {

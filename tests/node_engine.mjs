@@ -35,7 +35,7 @@ if (job.mode === 'session') {
         close = () => client.end();
     }
 }
-const importEngine = () => import(pathToFileURL(resolve(source, 'node_modules/asqueel-migration-engine/index.js')).href);
+const importEngine = () => import(pathToFileURL(resolve(source, 'node_modules/@asqueel/asqueel-migration-engine/index.js')).href);
 let output;
 try {
     const database = await engine.databaseFor(job.backend, job.connection,
@@ -51,7 +51,14 @@ try {
     for (const [key, name] of [['errors', 'errors'], ['phase', 'phase'], ['rolledBack', 'rolled_back'],
         ['partialStatePossible', 'partial_state_possible']])
         if (error[key] !== undefined) attributes[name] = error[key];
-    output = {error: error.message, type: error.constructor.name, attributes};
+    // engine_parity.driver_fields: what a driver error carries. JavaScript has no
+    // Python args tuple; binding_parity.normal drops that key.
+    const driverFields = value => value?.driver === undefined ? (value ?? null)
+        : {module: value.driver, class: value.name, str: value.message, sqlstate: value.sqlstate ?? null,
+            sqlite_errorcode: value.driver === 'sqlite3' ? value.code : null};
+    output = {error: error.message, type: error.constructor.name, attributes,
+        driver: error.driver !== undefined ? driverFields(error) : null,
+        original_error: driverFields(error.originalError)};
 } finally {
     await close();
 }

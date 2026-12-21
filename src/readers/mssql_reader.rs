@@ -172,8 +172,22 @@ fn python_value(data: ColumnData<'_>) -> Value {
     }
 }
 
+/// Python pymssql error (see `driver_error::mssql_server_error`).
 pub fn tiberius_error(error: tiberius::error::Error) -> Error {
-    Error::SqlMigrationError(error.to_string())
+    match error {
+        tiberius::error::Error::Server(token) => crate::driver_error::mssql_server_error(
+            token.code(),
+            token.class(),
+            token.state(),
+            token.line(),
+            token.message(),
+        ),
+        // pymssql raises OperationalError when the connection fails.
+        other => {
+            crate::driver_error::DriverError::new("pymssql", "OperationalError", other.to_string())
+                .into()
+        }
+    }
 }
 
 /// A Python pymssql connection: a tiberius client driven by a

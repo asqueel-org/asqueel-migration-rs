@@ -100,6 +100,15 @@ def database(backend, engine, connection=None):
                         connection=connection, engine=engine)
 
 
+def driver_fields(error):
+    """What the exception of a database driver carries: module, class, text, args and codes."""
+    if not isinstance(error, BaseException):
+        return error
+    return {"module": type(error).__module__.split(".")[0], "class": type(error).__name__, "str": str(error),
+            "args": repr(error.args), "sqlstate": getattr(error, "sqlstate", None),
+            "sqlite_errorcode": getattr(error, "sqlite_errorcode", None)}
+
+
 def run(backend, engine, op, structure, flags, connection=None):
     db = database(backend, engine, connection)
     try:
@@ -110,7 +119,9 @@ def run(backend, engine, op, structure, flags, connection=None):
         return {"error": str(error), "type": type(error).__name__,
                 "attributes": {key: getattr(error, key) for key in
                                ("errors", "phase", "rolled_back", "partial_state_possible")
-                               if hasattr(error, key)}}
+                               if hasattr(error, key)},
+                "driver": driver_fields(error) if type(error).__name__ not in ASQUEEL_ERRORS else None,
+                "original_error": driver_fields(getattr(error, "original_error", None))}
     finally:
         db.closeConnection()
 
@@ -122,19 +133,6 @@ def outcome(result):
     if result.get("skipped"):
         return "skipped"
     return "empty" if result.get("empty") else "ok"
-
-
-def driver_outcome(result):
-    """`outcome`, with a database driver error as `driver: <first line>`.
-
-    Python raises the psycopg exception class; Rust raises SqlMigrationError
-    with the same server message, without the libpq `LINE n:` context.
-    """
-    if "error" in result and result["type"] not in ASQUEEL_ERRORS:
-        return "driver: " + result["error"].splitlines()[0]
-    if result.get("type") == "SqlMigrationError" and result["error"].startswith("operator does not exist"):
-        return "driver: " + result["error"].splitlines()[0]
-    return outcome(result)
 
 
 def twin(backend, label, op, structure, *, after=None, expect="ok", **flags):
@@ -222,15 +220,22 @@ def steps(backend):
     return back
 
 
-def partial(backend, current):
-    """MySQL: DDL is not atomic; the first statement stays after the failure."""
+def driver_failure(backend, current):
+    """A unique index on duplicate rows: the driver error inside MigrationExecutionError.
+
+    MySQL: DDL is not atomic; the first statement stays after the failure.
+    """
     schema = backend.schemas[0]
     backend.execute(f"INSERT INTO {table(backend, 'site')} (id, name) VALUES (20, 'dup'), (21, 'dup')")
     target = model(schema, site_extra=[{"name": "note", "dtype": "T"}, {"name": "kind", "dtype": "T"},
-                                       {"name": "extra", "dtype": "T"}], unique_name=True)
-    result = twin(backend, "partial failure", "migrate", target, expect="MigrationExecutionError")
-    check(f"{backend.name} partial state possible",
-          result.get("attributes", {}).get("partial_state_possible") is True, json.dumps(result))
+                                       {"name": "extra", "dtype": "T"}], unique_name=True,
+                   on_update=None if backend.name == "duckdb" else "CASCADE")
+    result = twin(backend, "driver failure", "migrate", target, expect="MigrationExecutionError")
+    check(f"{backend.name} driver failure keeps the driver exception",
+          isinstance(result["original_error"], dict), json.dumps(result))
+    if backend.name == "mysql":
+        check(f"{backend.name} partial state possible",
+              result.get("attributes", {}).get("partial_state_possible") is True, json.dumps(result))
     backend.execute(f"DELETE FROM {table(backend, 'site')} WHERE name = 'dup'")
 
 
@@ -258,12 +263,20 @@ def concurrency(backend, current, schema):
         # The loser fails at the point where it sees the winner's change: the
         # message depends on that point, the class does not.
         messages = [result["error"] for result in results if "error" in result]
-        summary = sorted(driver_outcome(result) for result in results)
+        # SQLite: the message depends on the race (STALE_RACE). PostgreSQL: the
+        # loser gets the driver error, compared whole (class, text with the
+        # libpq LINE context, SQLSTATE).
+        summary = sorted(outcome(result) if backend.name == "sqlite"
+                         else json.dumps({key: result.get(key) for key in ("type", "error", "driver")},
+                                         sort_keys=True, default=str)
+                         for result in results)
         outcomes[pair] = (summary, backend.dump())
-        expected = (["StaleMigrationPlan", "ok"] if backend.name == "sqlite"
-                    else ["driver: operator does not exist: bigint ~ unknown", "ok"])
-        check(f"{backend.name} concurrency {'/'.join(pair)} one winner",
-              summary == expected and (backend.name != "sqlite" or set(messages) <= STALE_RACE),
+        loser = [result for result in results if "error" in result]
+        expected_loser = (len(loser) == 1 and (
+            set(messages) <= STALE_RACE if backend.name == "sqlite"
+            else loser[0]["type"] == "UndefinedFunction" and loser[0]["driver"]["sqlstate"] == "42883"
+            and "\nLINE 1: " in loser[0]["error"]))
+        check(f"{backend.name} concurrency {'/'.join(pair)} one winner", expected_loser,
               json.dumps(results)[:1500])
         print(f"     {'/'.join(pair)}: {messages}")
     first = outcomes[("python", "python")]
@@ -391,25 +404,29 @@ def main():
             sqlite = Sqlite(root)
             selection(sqlite)
             current = steps(sqlite)
+            driver_failure(sqlite, current)
             concurrency(sqlite, current, "main")
             caller(sqlite, "main")
         if not only or "duckdb" in only:
-            steps(Duckdb(root))
+            duckdb_backend = Duckdb(root)
+            driver_failure(duckdb_backend, steps(duckdb_backend))
         if not only or "postgres" in only:
             with cluster(root) as server:
                 postgres = Postgres(server, "geo")
                 postgres.admin("CREATE DATABASE work")
                 current = steps(postgres)
+                driver_failure(postgres, current)
                 concurrency(postgres, current, "geo")
                 lock_wait(postgres, "geo")
                 caller(postgres, "geo")
         if not only or "mysql" in only:
             with mysql_server() as (container, conf):
                 mysql = Mysql(container, conf)
-                partial(mysql, steps(mysql))
+                driver_failure(mysql, steps(mysql))
         if not only or "mssql" in only:
             with mssql_server() as conf:
-                steps(Mssql(conf))
+                mssql = Mssql(conf)
+                driver_failure(mssql, steps(mssql))
     print(f"{len(STEPS)} checks, {len(FAILURES)} failures")
     if FAILURES:
         raise SystemExit(1)

@@ -213,12 +213,14 @@ pub fn pymysql_connect(
 /// error of the server.
 pub fn mysql_error(error: mysql::Error) -> Error {
     match error {
-        mysql::Error::MySqlError(server) => Error::SqlMigrationError(format!(
-            "({}, {})",
-            server.code,
-            crate::python::python_repr_str(&server.message)
-        )),
-        other => Error::SqlMigrationError(other.to_string()),
+        mysql::Error::MySqlError(server) => {
+            crate::driver_error::mysql_server_error(server.code, &server.message, &server.state)
+        }
+        // pymysql raises OperationalError when the connection fails.
+        other => {
+            crate::driver_error::DriverError::new("pymysql", "OperationalError", other.to_string())
+                .into()
+        }
     }
 }
 
