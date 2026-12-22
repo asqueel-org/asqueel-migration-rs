@@ -595,7 +595,7 @@ impl SqlMigrator<'_, '_> {
     }
 
     pub fn is_empty_column(&mut self, item: &Value) -> Result<bool> {
-        if self.conversion_checks.is_some() {
+        if let Some(checks) = &mut self.conversion_checks {
             let (schema, table, name) = (
                 text(&item["schema_name"]),
                 text(&item["table_name"]),
@@ -608,7 +608,6 @@ impl SqlMigrator<'_, '_> {
                 "{} IS NOT NULL",
                 self.db.adapter_ref().adapt_sql_name(&name)
             );
-            let checks = self.conversion_checks.as_mut().expect("checked above");
             let (nonnull, _) = checks.add(
                 &schema,
                 &table,

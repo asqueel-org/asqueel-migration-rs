@@ -16,6 +16,6 @@ case "$1" in
       echo "Revision $GITHUB_SHA · $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       echo "Elapsed $(( $(date +%s) - $(cat "$RUNNER_TEMP/start-time") )) seconds"
       awk 'NR==1 {start=$1} $1>peak {peak=$1} END {printf "Peak extra disk usage (5 s samples) %.1f MiB\n", (peak-start)/1024}' "$file"
-    } >> "$GITHUB_STEP_SUMMARY"
+    } | tee -a "$GITHUB_STEP_SUMMARY"
     ;;
 esac
