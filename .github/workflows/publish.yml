@@ -1,14 +1,11 @@
-name: Publish Rust and native bindings
+name: Release verified 0.5.0 bindings
 on:
   push:
-    tags: ['v*']
-
+    branches: [verify/package-050]
 permissions:
   contents: read
-
 jobs:
-  prepare:
-    if: github.repository == 'asqueel-org/asqueel-migration-rs'
+  verify:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -16,79 +13,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
-      - name: Verify release and recover the tested packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          test "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="asqueel-migration").version')" = "$version"
-          git merge-base --is-ancestor HEAD origin/main
-          bash .github/releases/bindings.sh
-          awk -v v="$version" 'index($0, "## [" v "]")==1 {on=1; next}
-            on && /^## \[/ {exit} on {print}' CHANGELOG.md > "$RUNNER_TEMP/packages/release-notes.md"
-          test -s "$RUNNER_TEMP/packages/release-notes.md"
-          cp ".github/releases/$version.sha256" "$RUNNER_TEMP/packages/SHA256SUMS"
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: packages
-          path: ${{ runner.temp }}/packages/
-          retention-days: 7
-
-  publish:
-    needs: prepare
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-      CARGO_BUILD_JOBS: "3"
-      CXXFLAGS: "-g0"
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - run: bash .github/workflows/metrics.sh start
-      - run: rustup update stable --no-self-update && rustc -V && cargo -V
-      - uses: rust-lang/crates-io-auth-action@v1
-        id: auth
-      - run: cargo publish --locked -p asqueel-migration
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - run: cd target/package && sha256sum *.crate | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: crate
-          path: target/package/*.crate
-          retention-days: 7
-          if-no-files-found: error
-      - if: always()
-        run: bash .github/workflows/metrics.sh stop
-
-  github-release:
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
+          ref: refs/tags/v0.5.0
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = dcdf3a6617c9a3c350ed51990b28b5dcc5c413c2
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: packages
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: crate
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum *.crate >> SHA256SUMS
+          github-token: ${{ github.token }}
+          run-id: 51062764081
+          artifact-ids: 17547918541
+          merge-multiple: true
+          path: checked
+      - run: |
+          cd checked
+          cmp SHA256SUMS ../.github/releases/0.5.0.sha256
           sha256sum --check SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
-            --title="asqueel-migration $GITHUB_REF_NAME" --notes-file=release-notes.md \
-            SHA256SUMS *.crate *.whl *.tgz
+          test "$(ls -1 | wc -l)" -eq 7
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages
+          path: checked/
+          retention-days: 7
 
   pypi:
-    needs: github-release
+    needs: verify
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -101,7 +48,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@v1.14.3
 
   npm:
-    needs: github-release
+    needs: verify
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -120,9 +67,9 @@ jobs:
           sha256sum --check SHA256SUMS
           npm install -g npm@latest --ignore-scripts
           node -v && npm -v
-          for package in *-darwin-arm64-*.tgz *-linux-x64-gnu-*.tgz "asqueel-asqueel-migration-engine-${GITHUB_REF_NAME#v}.tgz"; do
+          for package in *-darwin-arm64-*.tgz *-linux-x64-gnu-*.tgz "asqueel-asqueel-migration-engine-0.5.0.tgz"; do
             name=$(tar xOf "$package" package/package.json | jq -r .name)
-            ref="$name@${GITHUB_REF_NAME#v}"
+            ref="$name@0.5.0"
             if ! npm view "$ref" dist.integrity >/dev/null 2>&1; then
               npm publish "./$package" --access public --ignore-scripts
             fi
