@@ -1,0 +1,37 @@
+name: Verify 0.5.0 release archive
+on:
+  push:
+    branches: [verify/package-050]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "3"
+      CXXFLAGS: "-g0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/v0.5.0
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = dcdf3a6617c9a3c350ed51990b28b5dcc5c413c2
+      - run: bash .github/workflows/metrics.sh start
+      - run: rustup update stable --no-self-update && rustc -V && cargo -V
+      - run: cargo package -p asqueel-migration --locked
+      - run: |
+          cd target/package
+          sha256sum asqueel-migration-0.5.0.crate | tee SHA256SUMS
+          tar xOf asqueel-migration-0.5.0.crate asqueel-migration-0.5.0/.cargo_vcs_info.json | jq -e '.git.sha1=="dcdf3a6617c9a3c350ed51990b28b5dcc5c413c2"'
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: verified-crate
+          path: |
+            target/package/*.crate
+            target/package/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        run: bash .github/workflows/metrics.sh stop
