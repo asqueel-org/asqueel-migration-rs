@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Promote the tested packages only when all build inputs still match.
+set -euo pipefail
+version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="asqueel-migration").version')
+case "$version" in
+  0.5.0) revision=7a01f215032cd8cf96c5d24b7c0f2b6e44bc3895; run=50977462856 ;;
+  *) if [[ ${1:-} == --ci ]]; then exit 0; fi; exit 1 ;;
+esac
+if [[ ${1:-} == --ci ]]; then
+  [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]] || exit 0
+  git diff --quiet "$revision" HEAD -- . ':!.github' ':!CHANGELOG.md' ':!README.md' ':!bindings/python/README.md' || exit 0
+  available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired == false)] | length')
+  [[ "$available" == 5 ]] || exit 0
+  echo "reuse=true" >> "$GITHUB_OUTPUT"
+fi
+git diff --exit-code "$revision" HEAD -- . ':!.github' ':!CHANGELOG.md' ':!README.md' ':!bindings/python/README.md'
+test "$(gh run view "$run" --json headSha,conclusion --jq '.headSha+" "+.conclusion')" = "$revision success"
+dest="$RUNNER_TEMP/packages"
+mkdir -p "$dest"
+gh run download "$run" --dir "$RUNNER_TEMP/tested"
+while read -r hash file; do
+  cp "$RUNNER_TEMP"/tested/*/"$file" "$dest/"
+done < ".github/releases/$version.sha256"
+(cd "$dest" && sha256sum --check "$GITHUB_WORKSPACE/.github/releases/$version.sha256")
+echo "Verified packages from $revision, run $run" >> "$GITHUB_STEP_SUMMARY"

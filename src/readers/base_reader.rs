@@ -21,11 +21,23 @@ pub type TableMap = IndexMap<(String, String), Map<String, Value>>;
 /// Python dict keyed by the `(schema_name, table_name, column_name)` tuple.
 pub type ColumnKeyed<T> = IndexMap<(String, String, String), Vec<T>>;
 
+/// Python `PgReader.index_opclasses`: keyed by the
+/// `(schema_name, table_name, index_name, column_name)` tuple, the value is
+/// the `(qualified, canonical)` operator class names.
+pub type IndexOpclasses = IndexMap<(String, String, String, String), (String, String)>;
+
+/// Python `PgReader.fetch_programs` result: the function rows and the
+/// trigger rows.
+pub type Programs = (Vec<Vec<Value>>, Vec<Vec<Value>>);
+
 /// The instance attributes of Python `BaseReader`.
 #[derive(Default)]
 pub struct BaseReaderFields {
     pub column_unique_objects: ColumnKeyed<(String, String)>,
     pub column_unique_indexes: ColumnKeyed<Value>,
+    /// Python `PgReader.index_opclasses`; the other readers leave it empty,
+    /// as Python `getattr(reader, 'index_opclasses', None)` finds none.
+    pub index_opclasses: IndexOpclasses,
     pub json_structure: Value,
     pub json_meta: Value,
 }
@@ -61,6 +73,18 @@ pub trait BaseReader {
     fn fetch_extensions(&mut self) -> Result<Map<String, Value>>;
 
     fn fetch_event_triggers(&mut self) -> Result<Map<String, Value>>;
+
+    /// Python `hasattr(self, 'fetch_programs')`: `None` for the readers
+    /// without `fetch_programs`.
+    fn fetch_programs(&mut self, _schemas: &[String]) -> Result<Option<Programs>> {
+        Ok(None)
+    }
+
+    /// Python `process_programs`; only the readers with `fetch_programs`
+    /// receive data.
+    fn process_programs(&mut self, _data: Programs) -> Result<()> {
+        Ok(())
+    }
 
     fn is_empty_column(
         &mut self,
@@ -98,6 +122,7 @@ pub trait BaseReader {
         let mut indexes = None;
         let mut extensions = None;
         let mut event_triggers = None;
+        let mut programs = None;
         let fetched = (|| -> Result<()> {
             self.connect()?;
             if !schemas.is_empty() {
@@ -106,6 +131,7 @@ pub trait BaseReader {
                 indexes = Some(self.fetch_indexes(&schemas)?);
                 extensions = Some(self.fetch_extensions()?);
                 event_triggers = Some(self.fetch_event_triggers()?);
+                programs = self.fetch_programs(&schemas)?;
             }
             Ok(())
         })();
@@ -122,13 +148,16 @@ pub trait BaseReader {
             self.process_constraints(data)?;
         }
         if let Some(data) = indexes {
-            self.process_indexes(data);
+            self.process_indexes(data)?;
         }
         if let Some(data) = extensions {
             self.process_extensions(data);
         }
         if let Some(data) = event_triggers {
             self.process_event_triggers(data);
+        }
+        if let Some(data) = programs {
+            self.process_programs(data)?;
         }
         Ok(self.fields().json_structure.clone())
     }
@@ -176,7 +205,7 @@ pub trait BaseReader {
                 }
                 let table_name = table_name.unwrap_or_default();
                 let col_item =
-                    new_column_item(&schema_name, table_name, column_name, Some(colattr));
+                    new_column_item(&schema_name, table_name, column_name, Some(colattr))?;
                 tables[table_name]["columns"][column_name] = col_item;
             }
         }
@@ -304,7 +333,7 @@ pub trait BaseReader {
         }
     }
 
-    fn process_indexes(&mut self, indexes_dict: TableMap) {
+    fn process_indexes(&mut self, indexes_dict: TableMap) -> Result<()> {
         for ((schema_name, table_name), index_dict) in indexes_dict {
             for (index_name, index_attributes) in index_dict {
                 if python_bool_opt(index_attributes.get("constraint_type")) {
@@ -327,9 +356,11 @@ pub trait BaseReader {
                     &schema_name,
                     &table_name,
                     &indexed_columns,
-                    Some(index_attributes),
+                    Some(index_attributes.clone()),
                     Some(&index_name),
-                );
+                )?;
+                // Column uniqueness cannot represent a non-default operator class.
+                let column = column.filter(|_| !python_bool_opt(index_attributes.get("opclasses")));
                 if let Some(column) = column {
                     self.mark_column_unique(
                         &schema_name,
@@ -354,6 +385,7 @@ pub trait BaseReader {
                     [&entity_name] = index_item;
             }
         }
+        Ok(())
     }
 
     /// Python `mark_column_unique(table_json, column_name, kind, object_name)`:

@@ -1,0 +1,16 @@
+[package]
+name = "asqueel-migration-engine-python"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Python binding of the Rust engine of asqueel-migration"
+publish = false
+
+[lib]
+name = "_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+asqueel-migration = { path = "../.." }
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+serde_json = { version = "1", features = ["preserve_order"] }

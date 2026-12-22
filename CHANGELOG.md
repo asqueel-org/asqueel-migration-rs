@@ -6,6 +6,20 @@ All notable changes to asqueel-migration (Rust) are recorded here. The format fo
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-22
+
+- Use `migration_plan` and `migrate` to review and execute schema changes.
+  The engine checks reviewed plans and conversion analyses before applying changes.
+  The older `plan_migration` and `apply_migration` entry points are deprecated.
+- PostgreSQL supports functions, triggers, vector columns and vector indexes.
+  PostgreSQL and SQLite support caller-owned sessions.
+- The versioned `asqueel-migration/1` contract connects Rust to Python and Node.js/Bun.
+  Native packages target Linux x86-64 (glibc) and macOS arm64.
+- Python users can install `asqueel-migration` and `asqueel-migration-engine==0.5.0`
+  and choose `engine="rust"`. Python remains the default.
+- The npm package `@asqueel/asqueel-migration-engine@0.5.0` loads its matching
+  platform package. Integration in the JS client ships separately.
+
 ## [0.4.0] — 2026-12-03
 
 First release on crates.io. The version number follows the minor version of

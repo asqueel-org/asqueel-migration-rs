@@ -5,8 +5,11 @@
 //! The text of a formal schema error comes from the validator library.
 
 use crate::exceptions::{Error, Result};
-use crate::python::python_str;
-use crate::structures::{hashed_name, strings, COL_JSON_KEYS, DTYPE_CODES, FORMAT_VERSION};
+use crate::python::{python_repr, python_str};
+use crate::structures::{
+    hashed_name, strings, validate_opclasses, vector_dimension, COL_JSON_KEYS, DTYPE_CODES,
+    FORMAT_VERSION,
+};
 use serde_json::{json, Map, Value};
 
 const ROOT_CONTAINERS: [&str; 3] = ["schemas", "extensions", "event_triggers"];
@@ -78,17 +81,58 @@ impl StructureValidator {
                     continue;
                 }
                 let schema_item = &mut root[container][&schema_name];
+                if schema_item.get("functions").is_some() {
+                    self.normalize_collection(schema_item, "functions", &schema_path);
+                }
                 for (table_path, table_name) in
                     self.normalize_collection(schema_item, "tables", &schema_path)
                 {
                     let table_item = &mut schema_item["tables"][&table_name];
+                    if table_item.get("triggers").is_some() {
+                        self.normalize_collection(table_item, "triggers", &table_path);
+                    }
                     if table_item.get("attributes").is_none() {
                         table_item["attributes"] = Value::Object(Map::new());
                     }
                     for table_container in TABLE_CONTAINERS {
-                        self.normalize_collection(table_item, table_container, &table_path);
+                        let entries =
+                            self.normalize_collection(table_item, table_container, &table_path);
+                        if table_container == "columns" {
+                            for (path, column) in entries {
+                                self.normalize_vector_size(
+                                    &path,
+                                    &mut table_item["columns"][&column],
+                                );
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    /// Keep normalized JSON consistent with producer-built VEC columns.
+    pub fn normalize_vector_size(&mut self, path: &str, column: &mut Value) {
+        let Some(attrs) = column.get_mut("attributes").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if attrs.get("dtype").and_then(Value::as_str) != Some("VEC") || !attrs.contains_key("size")
+        {
+            return;
+        }
+        let dimension = match vector_dimension(&attrs["size"]) {
+            Ok(dimension) => dimension,
+            Err(error) => {
+                self.errors.push(format!("{path}: {error}"));
+                return;
+            }
+        };
+        match dimension {
+            None => {
+                attrs.shift_remove("size");
+            }
+            Some(dimension) => {
+                attrs.insert("size".to_string(), Value::from(dimension));
             }
         }
     }
@@ -144,6 +188,12 @@ impl StructureValidator {
 
     pub fn check_root(&mut self, root: &Value) {
         self.current_root = root.clone();
+        if let Some(prefix) = root.get("program_prefix") {
+            if prefix.as_str().is_none_or(|text| text.trim().is_empty()) {
+                self.errors
+                    .push("program_prefix must be a non-empty string".to_string());
+            }
+        }
         if root.get("entity").and_then(Value::as_str) != Some("db") {
             self.errors.push("root: entity must be 'db'".to_string());
         }
@@ -160,6 +210,166 @@ impl StructureValidator {
         &self.current_root
     }
 
+    pub fn check_programs(
+        &mut self,
+        owner: &Value,
+        collection: &str,
+        schema: &str,
+        table: Option<&str>,
+    ) {
+        let items = owner
+            .get(collection)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (key, item) in items {
+            let path = format!("{schema}.{}.{collection}.{key}", table.unwrap_or(""));
+            if key.is_empty() {
+                self.errors
+                    .push(format!("{path}: expected a non-empty program name"));
+                continue;
+            }
+            if let Some(prefix) = self
+                .current_root()
+                .get("program_prefix")
+                .and_then(Value::as_str)
+            {
+                if !key.starts_with(prefix) {
+                    self.errors.push(format!("{path}: outside program_prefix"));
+                }
+            }
+            let empty = Map::new();
+            let attrs = item
+                .get("attributes")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let entity = &collection[..collection.len() - 1];
+            let table_value = table.map_or(Value::Null, Value::from);
+            if item.get("entity").and_then(Value::as_str) != Some(entity)
+                || item.get("entity_name").and_then(Value::as_str) != Some(key.as_str())
+                || item.get("schema_name").and_then(Value::as_str) != Some(schema)
+                || item.get("table_name").unwrap_or(&Value::Null) != &table_value
+            {
+                self.errors
+                    .push(format!("{path}: identity must match its parent and key"));
+            }
+            let mut required: Vec<&str>;
+            let allowed: Vec<&str>;
+            if collection == "functions" {
+                required = vec!["language", "return_type", "body", "volatility", "security"];
+                allowed = [required.as_slice(), &["arguments", "identity_arguments"]].concat();
+                let identity = attrs
+                    .get("identity_arguments")
+                    .or_else(|| attrs.get("arguments"));
+                let valid_identity =
+                    match (identity.and_then(Value::as_str), attrs.get("arguments")) {
+                        (Some(identity), Some(Value::String(_))) => {
+                            let suffix = format!("({identity})");
+                            key.ends_with(&suffix) && key.len() > suffix.len()
+                        }
+                        _ => false,
+                    };
+                if !valid_identity {
+                    self.errors
+                        .push(format!("{path}: expected name(identity_arguments)"));
+                }
+                let one_of = |name: &str, values: &[&str]| {
+                    attrs
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| values.contains(&value))
+                };
+                if !one_of("language", &["sql", "plpgsql"])
+                    || !one_of("security", &["INVOKER", "DEFINER"])
+                    || !one_of("volatility", &["IMMUTABLE", "STABLE", "VOLATILE"])
+                {
+                    self.errors
+                        .push(format!("{path}: invalid language, security or volatility"));
+                }
+            } else {
+                required = vec![
+                    "timing",
+                    "function_schema",
+                    "function_name",
+                    "for_each",
+                    "enabled",
+                ];
+                allowed = [required.as_slice(), &["events", "arguments", "condition"]].concat();
+                let one_of = |name: &str, values: &[&str]| {
+                    attrs
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| values.contains(&value))
+                };
+                let valid_events = match attrs.get("events") {
+                    Some(Value::Array(events)) if !events.is_empty() => {
+                        let names: Option<Vec<&str>> = events.iter().map(Value::as_str).collect();
+                        names.is_some_and(|names| {
+                            let mut canonical = names.clone();
+                            canonical.sort();
+                            canonical.dedup();
+                            names.iter().all(|event| {
+                                ["INSERT", "UPDATE", "DELETE", "TRUNCATE"].contains(event)
+                            }) && names == canonical
+                                && !(names.contains(&"TRUNCATE")
+                                    && attrs.get("for_each").and_then(Value::as_str) == Some("ROW"))
+                        })
+                    }
+                    _ => false,
+                };
+                if !valid_events
+                    || !one_of("timing", &["BEFORE", "AFTER"])
+                    || !one_of("for_each", &["ROW", "STATEMENT"])
+                    || !one_of("enabled", &["O", "D", "A", "R"])
+                {
+                    self.errors.push(format!(
+                        "{path}: invalid trigger timing, events, scope or enabled mode"
+                    ));
+                }
+                let valid_arguments = match attrs.get("arguments") {
+                    Some(Value::Array(arguments)) => arguments.iter().all(Value::is_string),
+                    _ => false,
+                };
+                if !valid_arguments {
+                    self.errors
+                        .push(format!("{path}: arguments must be a list of strings"));
+                }
+                if attrs.contains_key("condition") {
+                    required.push("condition");
+                }
+                if item
+                    .get("on_change_sql")
+                    .is_some_and(|sql| !sql.is_string())
+                {
+                    self.errors
+                        .push(format!("{path}: on_change_sql must be SQL text"));
+                }
+            }
+            let mut unknown: Vec<Value> = attrs
+                .keys()
+                .filter(|name| !allowed.contains(&name.as_str()))
+                .map(|name| Value::from(name.as_str()))
+                .collect();
+            if !unknown.is_empty() {
+                unknown.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                self.errors.push(format!(
+                    "{path}: unknown attributes {}",
+                    python_repr(&Value::Array(unknown))
+                ));
+            }
+            for name in required {
+                let valid = attrs
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty());
+                if !valid {
+                    self.errors
+                        .push(format!("{path}: missing or invalid {name}"));
+                }
+            }
+        }
+    }
+
     pub fn check_schema(&mut self, schema_name: &str, schema_item: &Value) {
         let where_ = format!("schemas.{schema_name}");
         if !schema_item.is_object() {
@@ -170,6 +380,7 @@ impl StructureValidator {
             self.errors
                 .push(format!("{where_}: entity_name must equal its key"));
         }
+        self.check_programs(schema_item, "functions", schema_name, None);
         for (table_name, table_item) in schema_item["tables"]
             .as_object()
             .cloned()
@@ -185,6 +396,7 @@ impl StructureValidator {
             self.errors.push(format!("{where_}: must be a dict"));
             return;
         }
+        self.check_programs(table_item, "triggers", schema_name, Some(table_name));
         let columns = table_item["columns"]
             .as_object()
             .cloned()
@@ -406,6 +618,13 @@ impl StructureValidator {
             .and_then(Value::as_object)
             .map(|map| map.keys().cloned().collect())
             .unwrap_or_default();
+        let empty_opclasses = Value::Object(Map::new());
+        if let Err(error) = validate_opclasses(
+            &index_columns,
+            attributes.get("opclasses").unwrap_or(&empty_opclasses),
+        ) {
+            self.errors.push(format!("{where_}: {error}"));
+        }
         for column_name in &index_columns {
             if !columns.contains_key(column_name) {
                 self.errors.push(format!(

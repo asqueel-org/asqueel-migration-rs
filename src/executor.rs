@@ -43,7 +43,9 @@ impl SqlMigrator<'_, '_> {
         }
         let empty = Value::Object(Map::new());
         let removals = dbitem.get("removals").unwrap_or(&empty);
-        let mut command_list: Vec<String> = list(removals.get("relations"));
+        // Foreign keys are dropped first: a removed index or table may need it gone.
+        let mut command_list: Vec<String> = values(dbitem.get("drop_triggers"));
+        command_list.extend(list(removals.get("relations")));
         let mut relation_command_list = Vec::new();
         for (schema_name, schema_item) in &schemas {
             let schema_command = schema_item
@@ -67,6 +69,11 @@ impl SqlMigrator<'_, '_> {
         }
         command_list.extend(relation_command_list);
         command_list.extend(list(removals.get("table_commands")));
+        // A dropped table can own a trigger referencing a removed function.
+        command_list.extend(values(dbitem.get("drop_functions")));
+        command_list.extend(values(dbitem.get("functions")));
+        command_list.extend(values(dbitem.get("triggers")));
+        command_list.extend(list(dbitem.get("program_hooks")));
         self.sql_commands.insert(
             "build_commands".to_string(),
             Value::from(command_list.join("\n")),
@@ -175,7 +182,17 @@ impl SqlMigrator<'_, '_> {
             .collect::<Vec<_>>()
             .join("\n");
         if !ddl_commands.is_empty() {
-            match self.db.adapter().execute(&ddl_commands, !atomic, false) {
+            let executed = if self.conversion_connection {
+                self.db.adapter().execute_conversion_ddl(&ddl_commands)
+            } else if !self.conversion_guards.is_empty() {
+                let guards = self.conversion_guards.clone();
+                self.db
+                    .adapter()
+                    .execute_guarded_ddl(&guards, &ddl_commands)
+            } else {
+                self.db.adapter().execute(&ddl_commands, !atomic, false)
+            };
+            match executed {
                 Ok(()) => {
                     phases_applied.push("ddl");
                     self.applied_backups = self.planned_backups.clone();
@@ -214,4 +231,12 @@ fn pop_text(sql_commands: &mut Map<String, Value>, key: &str) -> Option<String> 
         .shift_remove(key)
         .and_then(|value| value.as_str().map(str::to_string))
         .filter(|value| !value.is_empty())
+}
+
+/// Python `list(d.get(key, {}).values())` of a dict of SQL strings.
+fn values(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_object)
+        .map(|map| map.values().map(text).collect())
+        .unwrap_or_default()
 }

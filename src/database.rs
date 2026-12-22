@@ -6,10 +6,12 @@
 //! methods of the trait. An adapter overrides a method only where its
 //! Python class does something else.
 
-use crate::exceptions::Result;
+use crate::conversion_checks::TableKey;
+use crate::exceptions::{Error, Result};
 use crate::readers::BaseReader;
 use crate::writers::base_writer::TypeConversions;
 use crate::writers::BaseWriter;
+use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 pub trait BaseAdapter {
@@ -126,7 +128,10 @@ pub trait BaseAdapter {
         with_options: Option<&Map<String, Value>>,
         tablespace: Option<&str>,
         where_: Option<&str>,
+        opclasses: Option<&Map<String, Value>>,
     ) -> Result<String> {
+        // Python passes `opclasses` only to `PgAdapter.struct_create_index_sql`;
+        // `apply_table_capabilities` refuses them for every other dialect.
         self.writer().create_index_sql(
             schema_name,
             table_name,
@@ -137,6 +142,7 @@ pub trait BaseAdapter {
             with_options,
             tablespace,
             where_,
+            opclasses,
         )
     }
 
@@ -283,6 +289,60 @@ pub trait BaseAdapter {
 
     /// Python `execute(sql, autoCommit=False, manager=False)`.
     fn execute(&mut self, sql: &str, auto_commit: bool, manager: bool) -> Result<()>;
+
+    /// Python `getattr(adapter, 'conversion_transaction', None)`: false when
+    /// the adapter has no `conversion_transaction`.
+    fn has_conversion_transaction(&self) -> bool {
+        false
+    }
+
+    /// Python `with adapter.conversion_transaction(tables) as connection`:
+    /// the entry of the context. The adapter keeps the yielded connection
+    /// until `end_conversion_transaction`, the exit of the context.
+    fn conversion_transaction(&mut self, _tables: &[TableKey]) -> Result<()> {
+        Err(no_conversion_transaction())
+    }
+
+    /// Python exit of the `conversion_transaction` context: commit when
+    /// `success`, else roll back.
+    fn end_conversion_transaction(&mut self, _success: bool) -> Result<()> {
+        Err(no_conversion_transaction())
+    }
+
+    /// Python `connection.execute(sql, parameters).fetchall()` on the yielded connection.
+    fn conversion_execute(&mut self, _sql: &str, _parameters: &[Value]) -> Result<Vec<Vec<Value>>> {
+        Err(no_conversion_transaction())
+    }
+
+    /// Python `conversion_reader(connection)`: a reader on the yielded connection.
+    fn conversion_reader(&mut self) -> Result<&mut dyn BaseReader> {
+        Err(no_conversion_transaction())
+    }
+
+    /// Python `execute_conversion_ddl(connection, sql)`.
+    fn execute_conversion_ddl(&mut self, _sql: &str) -> Result<()> {
+        Err(no_conversion_transaction())
+    }
+
+    /// Python `getattr(adapter, 'execute_guarded_ddl', None)`: false when the
+    /// adapter has no `execute_guarded_ddl`.
+    fn has_execute_guarded_ddl(&self) -> bool {
+        false
+    }
+
+    /// Python `execute_guarded_ddl(guards, sql)`.
+    fn execute_guarded_ddl(&mut self, _guards: &ConversionGuards, _sql: &str) -> Result<()> {
+        Err(Error::SqlMigrationError(
+            "this adapter has no execute_guarded_ddl".to_string(),
+        ))
+    }
+}
+
+/// Python `SqlMigrator._conversion_guards`: `(predicate, expected)` pairs by table.
+pub type ConversionGuards = IndexMap<TableKey, Vec<(String, i64)>>;
+
+fn no_conversion_transaction() -> Error {
+    Error::SqlMigrationError("no conversion transaction is open".to_string())
 }
 
 pub trait Database {
@@ -314,4 +374,9 @@ pub trait Database {
 
     /// Python `getTenantSchemas`.
     fn get_tenant_schemas(&self) -> Result<Vec<String>>;
+
+    /// Python `getattr(db, 'borrowed_connection', None) is not None`.
+    fn has_borrowed_connection(&self) -> bool {
+        false
+    }
 }

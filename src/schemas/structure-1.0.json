@@ -22,6 +22,7 @@
       "properties": {
         "entity": {"const": "db"},
         "entity_name": {"type": "string", "minLength": 1},
+        "program_prefix": {"type": "string", "minLength": 1},
         "schemas": {
           "type": "object",
           "additionalProperties": {"$ref": "#/$defs/schema"}
@@ -38,11 +39,36 @@
       "required": ["entity", "entity_name", "schemas"],
       "additionalProperties": false
     },
+    "function": {
+      "type": "object",
+      "properties": {
+        "entity": {"const": "function"},
+        "entity_name": {"type": "string", "minLength": 1},
+        "schema_name": {"type": "string"},
+        "attributes": {"type": "object", "required": ["language", "body", "return_type", "arguments", "volatility", "security"]}
+      },
+      "required": ["entity", "entity_name", "schema_name", "attributes"],
+      "additionalProperties": false
+    },
+    "trigger": {
+      "type": "object",
+      "properties": {
+        "entity": {"const": "trigger"},
+        "entity_name": {"type": "string", "minLength": 1},
+        "schema_name": {"type": "string"},
+        "table_name": {"type": "string"},
+        "attributes": {"type": "object", "required": ["timing", "events", "for_each", "function_name", "function_schema", "arguments", "enabled"]},
+        "on_change_sql": {"type": "string"}
+      },
+      "required": ["entity", "entity_name", "schema_name", "table_name", "attributes"],
+      "additionalProperties": false
+    },
     "schema": {
       "type": "object",
       "properties": {
         "entity": {"const": "schema"},
         "entity_name": {"type": "string", "minLength": 1},
+        "functions": {"type": "object", "additionalProperties": {"$ref": "#/$defs/function"}},
         "tables": {
           "type": "object",
           "additionalProperties": {"$ref": "#/$defs/table"}
@@ -77,6 +103,7 @@
           "type": "object",
           "additionalProperties": {"$ref": "#/$defs/constraint"}
         },
+        "triggers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/trigger"}},
         "indexes": {
           "type": "object",
           "additionalProperties": {"$ref": "#/$defs/index"}
@@ -201,6 +228,7 @@
               "type": "object",
               "additionalProperties": {"type": ["string", "null"]}
             },
+            "opclasses": {"type": "object", "additionalProperties": {"type": "string"}},
             "with_options": {"type": "object"},
             "method": {"type": "string"},
             "unique": {"const": true},

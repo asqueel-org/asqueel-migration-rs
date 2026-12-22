@@ -160,6 +160,7 @@ pub trait BaseWriter {
         with_options: Option<&Map<String, Value>>,
         tablespace: Option<&str>,
         where_: Option<&str>,
+        opclasses: Option<&Map<String, Value>>,
     ) -> Result<String>;
 
     fn drop_table_pkey_sql(&self, schema_name: &str, table_name: &str) -> Result<String>;
@@ -172,6 +173,41 @@ pub trait BaseWriter {
     ) -> Result<String>;
 
     fn create_extension_sql(&self, extension_name: &str) -> Result<String>;
+
+    /// Python `PgWriter.create_function_sql`. The migrator calls the
+    /// program methods only for a dialect with the `functions` and
+    /// `triggers` capabilities.
+    fn create_function_sql(&self, _item: &Value, _replace: bool) -> Result<String> {
+        Err(self.missing_program_method("create_function_sql"))
+    }
+
+    /// Python `PgWriter.alter_function_sql`.
+    fn alter_function_sql(&self, _item: &Value) -> Result<String> {
+        Err(self.missing_program_method("alter_function_sql"))
+    }
+
+    /// Python `PgWriter.drop_function_sql`.
+    fn drop_function_sql(&self, _item: &Value) -> Result<String> {
+        Err(self.missing_program_method("drop_function_sql"))
+    }
+
+    /// Python `PgWriter.drop_trigger_sql`.
+    fn drop_trigger_sql(&self, _item: &Value) -> Result<String> {
+        Err(self.missing_program_method("drop_trigger_sql"))
+    }
+
+    /// Python `PgWriter.create_trigger_sql`.
+    fn create_trigger_sql(&self, _item: &Value) -> Result<String> {
+        Err(self.missing_program_method("create_trigger_sql"))
+    }
+
+    /// Python `AttributeError` of a writer without the program methods.
+    fn missing_program_method(&self, name: &str) -> Error {
+        Error::SqlMigrationError(format!(
+            "'{}' object has no attribute '{name}'",
+            self.type_name()
+        ))
+    }
 
     fn count_check_sql(&self, _check: &str, _expected: i64, _message: &str) -> Result<String> {
         Err(Error::SqlMigrationError(format!(

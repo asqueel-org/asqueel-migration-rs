@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "asqueel-migration/exchange-1.json",
+  "title": "asqueel-migration exchange contract 1",
+  "$defs": {
+    "request": {
+      "type": "object",
+      "properties": {
+        "contract": {"const": "asqueel-migration/1"},
+        "op": {"enum": ["catalog", "migration_plan", "migrate"]},
+        "structure": {"type": ["object", "string", "null"]},
+        "options": {
+          "type": "object",
+          "properties": {
+            "analyze": {"type": "boolean"},
+            "allow_removals": {"type": "boolean"},
+            "force": {"type": "boolean"},
+            "backup": {"type": "boolean"},
+            "ignore_constraint_name": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "expected_plan": {"type": ["string", "object", "null"]}
+      },
+      "required": ["contract", "op"],
+      "allOf": [
+        {"if": {"properties": {"op": {"enum": ["migration_plan", "migrate"]}}},
+         "then": {"required": ["structure"]}}
+      ],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "type": {"type": "string"},
+        "message": {"type": "string"},
+        "errors": {"type": "array", "items": {"type": "string"}},
+        "phase": {"type": "string"},
+        "dbname": {"type": "string"},
+        "original_error": {"type": "string"},
+        "rolled_back": {"type": "boolean"},
+        "partial_state_possible": {"type": "boolean"},
+        "driver_error": {
+          "type": "object",
+          "properties": {
+            "driver": {"type": "string"},
+            "class": {"type": "string"},
+            "message": {"type": "string"},
+            "sqlstate": {"type": "string"},
+            "code": {"type": "integer"},
+            "diag": {"type": "object"}
+          },
+          "required": ["driver", "class", "message"]
+        }
+      },
+      "required": ["type", "message"]
+    },
+    "response": {
+      "type": "object",
+      "properties": {
+        "contract": {"const": "asqueel-migration/1"},
+        "ok": {"type": "boolean"},
+        "op": {"type": "string"},
+        "result": {"type": "object"},
+        "error": {"$ref": "#/$defs/error"}
+      },
+      "required": ["contract", "ok"],
+      "oneOf": [
+        {"properties": {"ok": {"const": true}}, "required": ["op", "result"]},
+        {"properties": {"ok": {"const": false}}, "required": ["error"]}
+      ]
+    }
+  }
+}

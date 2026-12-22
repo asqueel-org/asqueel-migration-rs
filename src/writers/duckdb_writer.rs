@@ -651,6 +651,7 @@ impl BaseWriter for DuckdbWriter {
         _with_options: Option<&Map<String, Value>>,
         _tablespace: Option<&str>,
         _where: Option<&str>,
+        _opclasses: Option<&Map<String, Value>>,
     ) -> Result<String> {
         let q = |name: &str| self.quote_identifier(name);
         let column_list = match columns {

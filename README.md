@@ -32,22 +32,25 @@ The `tiberius` crate replaces pymssql. tiberius is asynchronous; `readers::mssql
 
 ## Library
 
-The service functions have the same arguments and results as Python `plan_migration` and `apply_migration`. The results are the same JSON dicts, with the same `plan_id`.
+The service functions have the same arguments and results as Python 0.6.1 `migration_plan` and `migrate`. The results are the same JSON dicts, with the same `plan_id` and `analysis_id`. A plan from Python is valid for Rust, and a plan from Rust is valid for Python.
 
 ```rust
-use asqueel_migration::{apply_migration, database_for, plan_migration};
+use asqueel_migration::{database_for, migrate, migration_plan};
 use serde_json::json;
 
 let params = json!({"dbname": "clienti.db"}).as_object().unwrap().clone();
 let mut database = database_for("sqlite", params, Some(vec!["main".into()]), None, None, None)?;
 let structure = serde_json::from_str(&std::fs::read_to_string("model.json")?)?;
-// allow_removals, force, backup, ignore_constraint_name
-let plan = plan_migration(&mut *database, &structure, false, false, false, true)?;
-let result = apply_migration(
-    &mut *database, &structure, plan["plan_id"].as_str().unwrap(), false, false, false, true,
-)?;
+// analyze, allow_removals, force, backup, ignore_constraint_name
+let plan = migration_plan(&mut *database, &structure, false, false, false, false, true)?;
+// expected_plan: None, a plan dict or a plan identifier
+let result = migrate(&mut *database, &structure, Some(&plan), false, false, false, true)?;
 assert_eq!(result["verified"], true);
 ```
+
+A structural plan reads no table data. With `analyze`, the plan also counts the incompatible values and the NULL values of each converted column, with one query per table. `migrate` measures again before it applies the DDL. On PostgreSQL it locks the converted tables in `ACCESS EXCLUSIVE` mode first. On SQLite it reserves the database with `BEGIN IMMEDIATE`. The measure, the catalog reading and the DDL use that transaction. A plan that no longer agrees with the database is refused before any change. `database.migration_plan(...)` and `database.migrate(...)` do the same on a `dyn Database`.
+
+`plan_migration` and `apply_migration` stay available and are deprecated, as in Python 0.6.1.
 
 For PostgreSQL, the connection parameters are the psycopg keywords, for example `{"host": "/tmp", "user": "postgres", "dbname": "clienti"}`. Only SQLite accepts a connection that the caller opened, as in Python.
 
@@ -74,9 +77,20 @@ cargo run -- check < job.json
 
 `python.rs` gives the Python meaning of the built-in operations that the reference uses: truth value, `==`, `defaultdict` access, `str.format` and `json.dumps(sort_keys=True)`. The Python mixins of `SqlMigrator` become `impl` blocks of one struct. The XML producer and the editor service are not part of the migrator and are not ported.
 
+## Bindings
+
+The engine runs one request of the contract `asqueel-migration/1` (`contract::run_job`). Two bindings expose it. They are workspace members and are not published to crates.io.
+
+| Binding | Folder | Package | Built with |
+| --- | --- | --- | --- |
+| Python | `bindings/python` | `asqueel-migration-engine` on PyPI | PyO3, maturin (`abi3`, Python 3.10+) |
+| Node.js and Bun | `bindings/node` | `@asqueel/asqueel-migration-engine` on npm | napi-rs |
+
+The callers select the engine explicitly: `database_for(..., engine="rust")` in asqueel-migration, `databaseFor(..., {engine: 'rust'})` in asqueel-js. A caller connection goes through the step protocol of `session.rs`: `PySession` calls the Python connection; `ChannelSession` sends each step to JavaScript. Each folder has a README and an example.
+
 ## Parity tests
 
-The parity scripts run the Python reference and the Rust port on the same databases. They need a Python environment with `asqueel-migration[postgresql]` 0.4.0. Build the test harness first:
+The parity scripts run the Python reference and the Rust port on the same databases. They need a Python environment with `asqueel-migration[postgresql]` 0.7.0. Build the test harness first:
 
 ```sh
 cargo build --example service
@@ -91,10 +105,32 @@ LC_ALL=en_US.UTF-8 python pipeline_parity.py
 
 `tests/parity.py`, `tests/conversions.py` and `tests/backups.py` also compare with the JavaScript migrator on SQLite. They need Node with `node:sqlite` and a checkout of `asqueel-js` with its dependencies. Set `ASQUEEL_JS` if the checkout is not the sibling directory.
 
+`tests/service_parity.py` compares `migration_plan` and `migrate` with Python 0.6.1 on SQLite and PostgreSQL: structural and analysed plans, reviews by plan dict and by identifier, stale and invalid reviews, conversions in strict, force and backup modes and the exchange of plans between the two engines. `tests/postgres_service.py` starts a disposable cluster and runs `tests/postgres_service.rs`: table locks, rollback, late writes and the guarded DDL of a low-level `SqlMigrator`. Without that cluster, `cargo test` reports these tests as passed and prints that they are skipped.
+
+```sh
+cd tests
+LC_ALL=en_US.UTF-8 python service_parity.py
+LC_ALL=en_US.UTF-8 python postgres_service.py
+```
+
 ```sh
 cd tests
 python parity.py
 python conversions.py
 python backups.py
 cargo test
+```
+
+### Engine and binding parity
+
+These scripts need the branch `feat/rust-engine` of asqueel-migration on the import path and the Python binding installed (`maturin develop` in `bindings/python`).
+
+- `tests/engine_parity.py` runs each step with `database_for(engine="python")` and `database_for(engine="rust")` on restored copies of the same database. It covers composite foreign keys with an optional parent and ON UPDATE CASCADE, NULL and Unicode data, refused data loss, reviewed and stale plans, the empty second plan, partial MySQL DDL, two concurrent migrations, PostgreSQL lock waits, caller connections and the engine selection errors. Give the backends as arguments: `sqlite duckdb postgres mysql mssql`.
+- `tests/binding_parity.py` runs the same steps through the Python engine, the Rust engine from Python (own and caller connections), asqueel-js in Node.js (own and caller connections) and asqueel-js in Bun (caller connection), on SQLite and PostgreSQL. Set `ASQUEEL_JS` to an asqueel-js checkout with `@asqueel/asqueel-migration-engine` in its `node_modules`.
+- `tests/asqueel_postgres.py` runs the PostgreSQL tests of Asqueel on a disposable cluster, once with each engine. `tests/asqueel_plugin/asqueel_rust_engine.py` is the pytest plugin that selects the Rust engine for every `database_for` call of Asqueel.
+
+```sh
+cd tests
+LC_ALL=en_US.UTF-8 python engine_parity.py sqlite duckdb postgres mysql mssql
+LC_ALL=en_US.UTF-8 python binding_parity.py
 ```

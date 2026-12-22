@@ -209,8 +209,19 @@ pub fn pymysql_connect(
     Ok(connection)
 }
 
+/// Python `str()` of a pymysql error: the tuple `(code, message)` for an
+/// error of the server.
 pub fn mysql_error(error: mysql::Error) -> Error {
-    Error::SqlMigrationError(error.to_string())
+    match error {
+        mysql::Error::MySqlError(server) => {
+            crate::driver_error::mysql_server_error(server.code, &server.message, &server.state)
+        }
+        // pymysql raises OperationalError when the connection fails.
+        other => {
+            crate::driver_error::DriverError::new("pymysql", "OperationalError", other.to_string())
+                .into()
+        }
+    }
 }
 
 /// One MySQL value, as the Python object pymysql returns.

@@ -7,6 +7,7 @@
 
 use crate::exceptions::{Error, Result};
 use crate::readers::base_reader::{BaseReader, BaseReaderFields, TableMap};
+use crate::session::SharedSession;
 use crate::sql::quote_identifier;
 use fancy_regex::Regex;
 use indexmap::IndexMap;
@@ -93,8 +94,13 @@ pub struct SqliteReader<'a> {
     pub connection_params: Map<String, Value>,
     conn: Option<Connection>,
     borrowed: Option<&'a Connection>,
+    /// Python `_borrowed is not None` for a connection that Rust moves into
+    /// the reader: `connect` and `close` keep `conn`.
+    lent: bool,
     connected: bool,
     pub schema_files: IndexMap<String, String>,
+    /// The caller session: every query goes through it.
+    session: Option<SharedSession>,
 }
 
 impl<'a> SqliteReader<'a> {
@@ -108,9 +114,55 @@ impl<'a> SqliteReader<'a> {
             connection_params,
             conn: None,
             borrowed: connection,
+            lent: false,
             connected: false,
             schema_files: schemas,
+            session: None,
         }
+    }
+
+    /// A reader on the caller session. The caller has attached the schemas.
+    pub fn with_session(
+        connection_params: Map<String, Value>,
+        schemas: IndexMap<String, String>,
+        session: SharedSession,
+    ) -> Self {
+        SqliteReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: None,
+            borrowed: None,
+            lent: false,
+            connected: false,
+            schema_files: schemas,
+            session: Some(session),
+        }
+    }
+
+    /// Python `SqliteReader(..., connection=connection)` for a connection
+    /// that the adapter opened. Rust moves it into the reader.
+    pub fn with_lent_connection(
+        connection_params: Map<String, Value>,
+        schemas: IndexMap<String, String>,
+        connection: Connection,
+    ) -> Self {
+        SqliteReader {
+            fields: BaseReaderFields::default(),
+            connection_params,
+            conn: Some(connection),
+            borrowed: None,
+            lent: true,
+            connected: false,
+            schema_files: schemas,
+            session: None,
+        }
+    }
+
+    /// The borrowed or lent connection, connected or not.
+    pub fn lent_connection(&self) -> Result<&Connection> {
+        self.borrowed
+            .or(self.conn.as_ref())
+            .ok_or_else(|| Error::SqlMigrationError("the reader is not connected".to_string()))
     }
 
     pub fn dbname(&self) -> String {
@@ -133,6 +185,9 @@ impl<'a> SqliteReader<'a> {
     }
 
     fn fetch(&self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>> {
+        if let Some(session) = &self.session {
+            return session.borrow_mut().query(sql, params);
+        }
         sqlite_fetchall(self.connection()?, sql, params)
     }
 
@@ -586,7 +641,7 @@ impl BaseReader for SqliteReader<'_> {
     }
 
     fn connect(&mut self) -> Result<()> {
-        if self.borrowed.is_some() {
+        if self.borrowed.is_some() || self.lent || self.session.is_some() {
             self.connected = true;
             return Ok(());
         }
@@ -622,7 +677,9 @@ impl BaseReader for SqliteReader<'_> {
     }
 
     fn close(&mut self) {
-        self.conn = None;
+        if !self.lent {
+            self.conn = None;
+        }
         self.connected = false;
     }
 

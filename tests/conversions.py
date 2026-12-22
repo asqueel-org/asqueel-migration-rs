@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 
 
-from asqueel_migration import MigrationExecutionError, UnsupportedMigration
+from asqueel_migration import UnsupportedMigration
+from asqueel_migration.exceptions import SqlMigrationError
 from parity import LANGUAGES, PROJECT, run
 
 
@@ -27,6 +28,16 @@ def snapshot(path):
         invoices = db.execute('SELECT * FROM invoice ORDER BY id').fetchall()
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
     return objects, rows, invoices
+
+
+def snapshot_with_orphans(path):
+    """Schema, rows and the orphans that PRAGMA foreign_key_check reports."""
+    with sqlite3.connect(path) as db:
+        schema = db.execute('SELECT type,name,sql FROM sqlite_schema ORDER BY name').fetchall()
+        customers = db.execute('SELECT *, typeof(name), typeof(__ins_user) FROM customer ORDER BY rowid').fetchall()
+        invoices = db.execute('SELECT id, customer_id, total FROM invoice ORDER BY rowid').fetchall()
+        orphans = db.execute('PRAGMA foreign_key_check').fetchall()
+    return schema, customers, invoices, orphans
 
 
 def check(root, language):
@@ -68,12 +79,31 @@ def check(root, language):
     with sqlite3.connect(path) as db:
         db.execute("UPDATE customer SET name='42', __ins_user='0.25'")
         db.execute("INSERT INTO invoice(id,customer_id) VALUES (999,'missing')")
+    # Python 0.6.1: the rebuild runs inside SqliteAdapter._transaction(rebuild=True).
+    # Its exit runs PRAGMA foreign_key_check before COMMIT, finds the orphan,
+    # rolls back and raises SqlMigrationError itself, not MigrationExecutionError.
+    before = snapshot_with_orphans(path)
+    # The orphan is the invoice row with id 999 (foreign_key_check reports its rowid).
+    orphan_ids = [int(row[0]) for row in before[2] if str(row[0]) == '999']
+    assert [o[0] for o in before[3]] == ['invoice'] and orphan_ids == [999], before[3]
+    message = 'Foreign key violation after conversion in main'
     try:
         run(language, 'apply', path, both_file)
-    except (MigrationExecutionError, subprocess.CalledProcessError):
-        pass
+    except SqlMigrationError as error:
+        assert language == 'python' and type(error) is SqlMigrationError, (language, type(error))
+        assert str(error) == message, str(error)
+        assert error.__cause__ is None and error.__context__ is None, repr(error.__context__)
+    except subprocess.CalledProcessError as error:
+        assert language != 'python', language
+        if language == 'rust':
+            assert json.loads(error.stdout)['error'] == message, error.stdout
+        else:
+            # asqueel-js applies SQLite migrations with its own src/sqlite.js, not a
+            # translation of 0.6.1: it checks the same orphans with another message.
+            assert 'Error: Foreign key violations after the migration\n' in error.stderr, error.stderr
     else:
         raise AssertionError('accepted an orphan after rebuilding the parent')
+    assert snapshot_with_orphans(path) == before, 'the rebuild was not rolled back'
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT DISTINCT name,typeof(name),__ins_user,typeof(__ins_user) FROM customer").fetchall() == [('42','text','0.25','text')]
         assert db.execute('SELECT count(*) FROM invoice').fetchone() == (2,)

@@ -4,8 +4,8 @@ use crate::exceptions::{Error, Result};
 use crate::python::{get_bool, get_str, python_bool, python_bool_opt};
 use crate::structures::{
     new_column_item, new_constraint_item, new_event_trigger_item, new_extension_item,
-    new_index_item, new_relation_item, new_schema_item, new_structure_root, new_table_item,
-    normalize_column_size, COL_JSON_KEYS,
+    new_function_item, new_index_item, new_relation_item, new_schema_item, new_structure_root,
+    new_table_item, new_trigger_item, normalize_column_size, COL_JSON_KEYS,
 };
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -38,6 +38,9 @@ impl JsonStructureProducer {
         let mut structure =
             new_structure_root(self.source.get("db").cloned().unwrap_or(Value::Null));
         let root = &mut structure["root"];
+        if let Some(prefix) = self.source.get("program_prefix") {
+            root["program_prefix"] = prefix.clone();
+        }
         for schema in list(&self.source, "schemas") {
             self.fill_schema(root, &schema)?;
         }
@@ -65,6 +68,28 @@ impl JsonStructureProducer {
     fn fill_schema(&self, root: &mut Value, schema: &Value) -> Result<()> {
         let schema_name = get_str(schema, "name").unwrap_or_default();
         root["schemas"][schema_name] = new_schema_item(schema_name);
+        if schema.get("functions").is_some() {
+            root["schemas"][schema_name]["functions"] = Value::Object(Map::new());
+            for entry in list(schema, "functions") {
+                let name = get_str(&entry, "name").unwrap_or_default();
+                let attrs: Map<String, Value> = entry
+                    .as_object()
+                    .map(|map| {
+                        map.iter()
+                            .filter(|(key, _)| key.as_str() != "name")
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let item = new_function_item(schema_name, name, Some(attrs));
+                let functions = &mut root["schemas"][schema_name]["functions"];
+                let entity_name = item["entity_name"].as_str().unwrap_or_default().to_string();
+                if functions.get(&entity_name).is_some() {
+                    return Err(Error::ValueError(format!("Duplicate function {name}")));
+                }
+                functions[entity_name] = item;
+            }
+        }
         for table in list(schema, "tables") {
             self.fill_table(root, schema_name, &table)?;
         }
@@ -74,6 +99,31 @@ impl JsonStructureProducer {
     fn fill_table(&self, root: &mut Value, schema_name: &str, table: &Value) -> Result<()> {
         let table_name = get_str(table, "name").unwrap_or_default();
         let mut table_item = new_table_item(schema_name, table_name);
+        if table.get("triggers").is_some() {
+            table_item["triggers"] = Value::Object(Map::new());
+            for entry in list(table, "triggers") {
+                let attrs: Map<String, Value> = entry
+                    .as_object()
+                    .map(|map| {
+                        map.iter()
+                            .filter(|(key, _)| !matches!(key.as_str(), "name" | "on_change_sql"))
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let name = get_str(&entry, "name").unwrap_or_default();
+                if table_item["triggers"].get(name).is_some() {
+                    return Err(Error::ValueError(format!("Duplicate trigger {name}")));
+                }
+                table_item["triggers"][name] = new_trigger_item(
+                    schema_name,
+                    table_name,
+                    name,
+                    Some(attrs),
+                    get_str(&entry, "on_change_sql"),
+                );
+            }
+        }
         let pkey = get_str(table, "pkey").filter(|text| !text.is_empty());
         if let Some(pkey) = pkey {
             table_item["attributes"]["pkeys"] = Value::from(pkey);
@@ -92,7 +142,7 @@ impl JsonStructureProducer {
                 table_name,
                 &column,
                 &pkey_cols,
-            );
+            )?;
         }
         for relation in list(table, "relations") {
             self.add_relation(&mut table_item, schema_name, table_name, &relation);
@@ -101,7 +151,7 @@ impl JsonStructureProducer {
             self.fill_constraint(&mut table_item, schema_name, table_name, &constraint)?;
         }
         for index in list(table, "indexes") {
-            self.add_index(&mut table_item, schema_name, table_name, &index);
+            self.add_index(&mut table_item, schema_name, table_name, &index)?;
         }
         root["schemas"][schema_name]["tables"][table_name] = table_item;
         Ok(())
@@ -114,7 +164,7 @@ impl JsonStructureProducer {
         table_name: &str,
         column: &Value,
         pkey_cols: &[String],
-    ) {
+    ) -> Result<()> {
         let name = get_str(column, "name").unwrap_or_default();
         let mut attrs: Map<String, Value> = COL_JSON_KEYS
             .iter()
@@ -143,7 +193,8 @@ impl JsonStructureProducer {
                 attrs.shift_remove("unique");
             }
         }
-        table_item["columns"][name] = new_column_item(schema_name, table_name, name, Some(attrs));
+        table_item["columns"][name] = new_column_item(schema_name, table_name, name, Some(attrs))?;
+        Ok(())
     }
 
     fn add_relation(
@@ -222,7 +273,7 @@ impl JsonStructureProducer {
         schema_name: &str,
         table_name: &str,
         index: &Value,
-    ) {
+    ) -> Result<()> {
         let mut columns = index.get("columns").cloned().unwrap_or(Value::Null);
         if let Value::Array(items) = &columns {
             // Python `dict.fromkeys(columns)`.
@@ -238,6 +289,9 @@ impl JsonStructureProducer {
             .unwrap_or_default();
         let mut attrs = Map::new();
         attrs.insert("columns".to_string(), columns);
+        if let Some(opclasses) = index.get("opclasses") {
+            attrs.insert("opclasses".to_string(), opclasses.clone());
+        }
         if get_bool(index, "unique") {
             attrs.insert("unique".to_string(), Value::Bool(true));
         }
@@ -252,9 +306,10 @@ impl JsonStructureProducer {
             &column_names,
             Some(attrs),
             get_str(index, "name"),
-        );
+        )?;
         let entity_name = item["entity_name"].as_str().unwrap_or_default().to_string();
         table_item["indexes"][entity_name] = item;
+        Ok(())
     }
 }
 

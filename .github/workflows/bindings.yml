@@ -1,0 +1,213 @@
+name: Bindings
+
+# Build the Python wheel and the Node.js addon on the supported platforms,
+# then install each artifact in a new environment and run its smoke test.
+# Supported platforms: macOS arm64 and Linux x86_64. This workflow publishes
+# nothing; release builds come from the same jobs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "3"
+  CXXFLAGS: "-g0"
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    outputs:
+      reuse: ${{ steps.source.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - id: source
+        run: bash .github/releases/bindings.sh --ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  python-wheel:
+    needs: candidate
+    if: needs.candidate.outputs.reuse != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            manylinux: "off"
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            # DuckDB 2.0 needs a C++17 compiler: manylinux_2_28 has GCC 14.
+            manylinux: "2_28"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
+      - run: rustup update stable --no-self-update && rustc -V
+      - uses: PyO3/maturin-action@v1.51.0
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          maturin-version: v1.16.0
+          rust-toolchain: stable
+          before-script-linux: dnf install -y openssl-devel pkgconf-pkg-config
+          args: --locked --release --out dist
+      - name: Stage wheels outside the container-owned output directory
+        run: |
+          mkdir "$RUNNER_TEMP/wheels"
+          cp bindings/python/dist/*.whl "$RUNNER_TEMP/wheels/"
+          cd "$RUNNER_TEMP/wheels"
+          shasum -a 256 *.whl | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          retention-days: 7
+          if-no-files-found: error
+          name: wheel-${{ matrix.target }}
+          path: ${{ runner.temp }}/wheels/
+      - if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
+
+  python-smoke:
+    needs: python-wheel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.3"
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist
+      - name: Install the wheel in a new environment and run the smoke test
+        run: |
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          python -V
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" -I "$GITHUB_WORKSPACE/bindings/python/example/smoke.py"
+      - if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
+
+  node-addon:
+    needs: candidate
+    if: needs.candidate.outputs.reuse != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64-gnu
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26.15.1
+      - run: rustup update stable --no-self-update && rustc -V && node -v && npm -v
+      - run: npm ci --no-audit --no-fund
+      - run: npm ls @napi-rs/cli
+      - run: npx napi build --platform --release --target ${{ matrix.target }}
+      - name: Check that the addon loads
+        run: node -e "require('./index.js')"
+      - name: Pack the platform addon and one shared JS package
+        run: |
+          mkdir -p "$RUNNER_TEMP/platform"
+          cp asqueel-migration-engine.${{ matrix.platform }}.node npm/${{ matrix.platform }}/
+          (cd npm/${{ matrix.platform }} && npm pack --pack-destination "$RUNNER_TEMP/platform")
+          if [ "$RUNNER_OS" = Linux ]; then
+            mkdir -p "$RUNNER_TEMP/shared"
+            # The platform packages do not exist on npm until the first release.
+            # Only the distributed wrapper needs them, not the build toolchain.
+            node package-wrapper.cjs "$RUNNER_TEMP/wrapper"
+            (cd "$RUNNER_TEMP/wrapper" && npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/shared")
+            (cd "$RUNNER_TEMP/shared" && shasum -a 256 *.tgz | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY")
+          fi
+          (cd "$RUNNER_TEMP/platform" && shasum -a 256 *.tgz | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY")
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: addon-${{ matrix.platform }}
+          path: ${{ runner.temp }}/platform/
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: npm-shared
+          path: ${{ runner.temp }}/shared/
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
+
+  node-smoke:
+    needs: node-addon
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 26.15.1
+      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: addon-${{ matrix.platform }}
+          path: platform
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: npm-shared
+          path: shared
+      - name: Verify the exact tarballs and install into a clean project
+        run: |
+          node -v && bun -v && npm -v
+          (cd platform && shasum -a 256 -c SHA256SUMS)
+          (cd shared && shasum -a 256 -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project" && npm init -y
+          npm install --offline --no-audit --no-fund "$GITHUB_WORKSPACE"/{platform,shared}/*.tgz
+          cp "$GITHUB_WORKSPACE/bindings/node/example/smoke.mjs" .
+      - name: Smoke test in Node.js
+        working-directory: ${{ runner.temp }}/project
+        run: node smoke.mjs
+      - name: Smoke test in Bun
+        working-directory: ${{ runner.temp }}/project
+        run: bun smoke.mjs
+      - if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop

@@ -17,7 +17,7 @@
 //! Each entity is a dict with at least `entity`, `entity_name` and `attributes`.
 
 use crate::exceptions::{Error, Result};
-use crate::python::{json_dumps, python_bool, python_bool_opt};
+use crate::python::{json_dumps, python_bool, python_bool_opt, python_repr, python_repr_str};
 use md5::{Digest, Md5};
 use serde_json::{json, Map, Value};
 
@@ -32,8 +32,8 @@ pub const DTYPE_CODES: [&str; 24] = [
 
 /// Tree of the database objects. `None` marks a leaf.
 pub fn entity_tree() -> Value {
-    json!({"schemas": {"tables": {
-        "columns": null, "relations": null, "constraints": null, "indexes": null,
+    json!({"schemas": {"functions": null, "tables": {
+        "triggers": null, "columns": null, "relations": null, "constraints": null, "indexes": null,
     }}})
 }
 
@@ -71,6 +71,78 @@ pub fn new_schema_item(schema_name: &str) -> Value {
         "tables": {},
         "schema_name": schema_name,
     })
+}
+
+/// Build a PostgreSQL function keyed by its input type signature.
+pub fn new_function_item(
+    schema_name: &str,
+    function_name: &str,
+    attributes: Option<Map<String, Value>>,
+) -> Value {
+    let mut attrs = Map::new();
+    attrs.insert("language".to_string(), Value::from("plpgsql"));
+    attrs.insert("arguments".to_string(), Value::from(""));
+    attrs.insert("volatility".to_string(), Value::from("VOLATILE"));
+    attrs.insert("security".to_string(), Value::from("INVOKER"));
+    attrs.extend(attributes.unwrap_or_default());
+    for key in ["volatility", "security"] {
+        let upper = text_value(&attrs[key]).to_uppercase();
+        attrs.insert(key.to_string(), Value::from(upper));
+    }
+    let identity = attrs
+        .get("identity_arguments")
+        .unwrap_or(&attrs["arguments"])
+        .clone();
+    if identity == attrs["arguments"] {
+        attrs.shift_remove("identity_arguments");
+    }
+    json!({
+        "entity": "function",
+        "entity_name": format!("{function_name}({})", text_value(&identity)),
+        "schema_name": schema_name,
+        "attributes": attrs,
+    })
+}
+
+/// Build a named PostgreSQL table trigger. Optional SQL runs after installation.
+pub fn new_trigger_item(
+    schema_name: &str,
+    table_name: &str,
+    trigger_name: &str,
+    attributes: Option<Map<String, Value>>,
+    on_change_sql: Option<&str>,
+) -> Value {
+    let mut attrs = Map::new();
+    attrs.insert("timing".to_string(), Value::from("AFTER"));
+    attrs.insert("for_each".to_string(), Value::from("ROW"));
+    attrs.insert("function_schema".to_string(), Value::from(schema_name));
+    attrs.insert("arguments".to_string(), json!([]));
+    attrs.insert("enabled".to_string(), Value::from("O"));
+    attrs.extend(attributes.unwrap_or_default());
+    for key in ["timing", "for_each"] {
+        let upper = text_value(&attrs[key]).to_uppercase();
+        attrs.insert(key.to_string(), Value::from(upper));
+    }
+    let mut events: Vec<String> = attrs
+        .get("events")
+        .map(strings)
+        .unwrap_or_default()
+        .iter()
+        .map(|event| event.to_uppercase())
+        .collect();
+    events.sort();
+    attrs.insert("events".to_string(), json!(events));
+    let mut item = json!({
+        "entity": "trigger",
+        "entity_name": trigger_name,
+        "schema_name": schema_name,
+        "table_name": table_name,
+        "attributes": attrs,
+    });
+    if let Some(sql) = on_change_sql.filter(|sql| !sql.is_empty()) {
+        item["on_change_sql"] = Value::from(sql);
+    }
+    item
 }
 
 /// Create a JSON item for a PostgreSQL extension.
@@ -112,15 +184,25 @@ pub fn new_column_item(
     table_name: &str,
     column_name: &str,
     attributes: Option<Map<String, Value>>,
-) -> Value {
-    json!({
+) -> Result<Value> {
+    let mut attributes = attributes.unwrap_or_default();
+    if attributes.get("dtype").and_then(Value::as_str) == Some("VEC")
+        && attributes.contains_key("size")
+    {
+        let dimension = vector_dimension(&attributes["size"])?;
+        attributes.insert(
+            "size".to_string(),
+            dimension.map_or(Value::Null, Value::from),
+        );
+    }
+    Ok(json!({
         "entity": "column",
         "entity_name": column_name,
-        "attributes": clean_attributes(&attributes.unwrap_or_default()),
+        "attributes": clean_attributes(&attributes),
         "schema_name": schema_name,
         "table_name": table_name,
         "column_name": column_name,
-    })
+    }))
 }
 
 /// Create a JSON item for a constraint (multi-column UNIQUE or CHECK).
@@ -193,6 +275,36 @@ pub fn new_relation_item(
     })
 }
 
+/// Accept literal PostgreSQL names, never SQL or prequoted paths.
+pub fn validate_opclasses(columns: &[String], opclasses: &Value) -> Result<()> {
+    let Some(opclasses) = opclasses.as_object() else {
+        return Err(Error::ValueError("opclasses must be a mapping".to_string()));
+    };
+    let pattern = fancy_regex::Regex::new(
+        r"^[A-Za-z_][A-Za-z_0-9$]{0,62}(?:\.[A-Za-z_][A-Za-z_0-9$]{0,62})?$",
+    )
+    .expect("valid pattern");
+    for (key, name) in opclasses {
+        if !columns.contains(key) {
+            return Err(Error::ValueError(format!(
+                "opclasses: {} is not an index key",
+                python_repr_str(key)
+            )));
+        }
+        let valid = name
+            .as_str()
+            .is_some_and(|name| pattern.is_match(name).unwrap_or(false));
+        if !valid {
+            return Err(Error::ValueError(format!(
+                "opclasses: invalid identifier {} for {}",
+                python_repr(name),
+                python_repr_str(key)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Create a JSON item for a database index.
 pub fn new_index_item(
     schema_name: &str,
@@ -200,21 +312,24 @@ pub fn new_index_item(
     columns: &[String],
     attributes: Option<Map<String, Value>>,
     index_name: Option<&str>,
-) -> Value {
+) -> Result<Value> {
     let mut attributes = attributes.unwrap_or_default();
     let hashed_entity_name = hashed_name(schema_name, table_name, columns, "idx");
+    if let Some(opclasses) = attributes.get("opclasses") {
+        validate_opclasses(columns, opclasses)?;
+    }
     let index_name = index_name
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| hashed_entity_name.clone());
     attributes.insert("index_name".to_string(), Value::from(index_name));
-    json!({
+    Ok(json!({
         "entity": "index",
         "entity_name": hashed_entity_name,
         "attributes": clean_attributes(&attributes),
         "schema_name": schema_name,
         "table_name": table_name,
-    })
+    }))
 }
 
 /// Create a recursively nested defaultdict. See `python::getitem`.
@@ -285,6 +400,27 @@ pub fn hashed_name(schema: &str, table: &str, columns: &[String], obj_type: &str
     format!("{obj_type}_{}", &hash_suffix[..8])
 }
 
+/// Canonical pgvector dimension, or None for an unconstrained vector.
+pub fn vector_dimension(size: &Value) -> Result<Option<String>> {
+    let text = match size {
+        Value::Null => return Ok(None),
+        Value::Number(number) if number.is_i64() || number.is_u64() => number.to_string(),
+        Value::String(text) => text.clone(),
+        _ => String::new(),
+    };
+    let digits = !text.is_empty() && text.len() <= 5 && text.bytes().all(|b| b.is_ascii_digit());
+    if digits {
+        let dimension: u32 = text.parse().expect("ASCII digits");
+        if (1..=16000).contains(&dimension) {
+            return Ok(Some(dimension.to_string()));
+        }
+    }
+    Err(Error::ValueError(format!(
+        "VEC size must be an integer from 1 to 16000, got {}",
+        python_repr(size)
+    )))
+}
+
 /// Canonicalize varchar min:max sizes; databases retain only the maximum.
 pub fn normalize_column_size(dtype: &Value, size: &Value) -> Value {
     if let (Some("A"), Some(text)) = (dtype.as_str(), size.as_str()) {
@@ -293,6 +429,14 @@ pub fn normalize_column_size(dtype: &Value, size: &Value) -> Value {
         }
     }
     size.clone()
+}
+
+/// Python `str` of a string value; other values give their JSON text.
+fn text_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// The string items of a Python list of names.

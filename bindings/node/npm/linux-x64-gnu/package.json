@@ -1,0 +1,29 @@
+{
+  "name": "@asqueel/asqueel-migration-engine-linux-x64-gnu",
+  "version": "0.5.0",
+  "cpu": [
+    "x64"
+  ],
+  "main": "asqueel-migration-engine.linux-x64-gnu.node",
+  "files": [
+    "asqueel-migration-engine.linux-x64-gnu.node"
+  ],
+  "description": "Rust engine of asqueel-migration for Node.js and Bun",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/asqueel-org/asqueel-migration-rs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "os": [
+    "linux"
+  ],
+  "libc": [
+    "glibc"
+  ]
+}

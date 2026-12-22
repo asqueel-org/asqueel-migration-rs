@@ -238,3 +238,47 @@ pub fn get_bool(value: &Value, key: &str) -> bool {
 pub fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
+
+/// Python `repr(text)` of a string.
+pub fn python_repr_str(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Python `repr(value)`.
+pub fn python_repr(value: &Value) -> String {
+    match value {
+        Value::String(text) => python_repr_str(text),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(python_repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, item)| format!("{}: {}", python_repr_str(key), python_repr(item)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => python_str(other),
+    }
+}

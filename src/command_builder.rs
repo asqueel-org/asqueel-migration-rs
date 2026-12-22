@@ -9,12 +9,14 @@
 use crate::exceptions::{Error, Result};
 use crate::migrator::SqlMigrator;
 use crate::python::{
-    get_bool, get_str, getitem, getpath, python_bool, python_eq, python_str, setdefault_list, text,
+    get_bool, get_str, getitem, getpath, python_bool, python_eq, python_repr, python_repr_str,
+    python_str, setdefault_list, text,
 };
 use crate::sqlite_conversion::{affinity, BACKUP_DEFAULT};
 use crate::structures::{hashed_name, strings};
 use crate::writers::base_writer::type_conversion;
 use fancy_regex::Regex;
+use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 
 pub const BACKUP_COMMENT: &str = "asqueel:conversion-backup";
@@ -66,6 +68,16 @@ impl SqlMigrator<'_, '_> {
             .adapter_ref()
             .create_db_sql(&self.db.get_dbname(), "UNICODE")?;
         *getpath(&mut self.commands, &["db", "command"]) = Value::from(sql);
+        // A fresh database needs its extensions before any dependent column.
+        for extension in item
+            .get("extensions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_extension(extension)?;
+        }
         for schema in item["schemas"]
             .as_object()
             .cloned()
@@ -84,6 +96,15 @@ impl SqlMigrator<'_, '_> {
             &mut self.commands,
             &["db", "schemas", &schema_name, "command"],
         ) = Value::from(sql);
+        for function in item
+            .get("functions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_function(function)?;
+        }
         for table in item["tables"]
             .as_object()
             .cloned()
@@ -153,6 +174,15 @@ impl SqlMigrator<'_, '_> {
         }
         let joined_substatements = substatements.join(",\n ");
         let sql = format!("CREATE TABLE {sqltablename}(\n {joined_substatements}\n);");
+        for trigger in item
+            .get("triggers")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+            .values()
+        {
+            self.added_trigger(trigger)?;
+        }
         let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
         getitem(self.table_dict(&schema_name, &table_name), "command")
             .clone_from(&Value::from(sql));
@@ -298,6 +328,236 @@ impl SqlMigrator<'_, '_> {
         Ok(())
     }
 
+    /// Opt-in containers: legacy models never claim unrelated routines or triggers.
+    pub fn prepare_programs(&mut self) {
+        self.program_hooks = IndexMap::new();
+        let prefix = self.orm_structure_mut()["root"]
+            .as_object_mut()
+            .and_then(|root| root.shift_remove("program_prefix"))
+            .filter(python_bool)
+            .map(|prefix| python_str(&prefix));
+        let caps = self.db.adapter_ref().capabilities();
+        let schemas: Vec<String> = self.orm_structure()["root"]["schemas"]
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        for schema in schemas {
+            // Python `[(owner, current, 'functions'), *((table, ..., 'triggers') ...)]`.
+            let mut targets: Vec<(Option<String>, &str)> = vec![(None, "functions")];
+            if let Some(tables) =
+                self.orm_structure()["root"]["schemas"][&schema]["tables"].as_object()
+            {
+                targets.extend(tables.keys().map(|name| (Some(name.clone()), "triggers")));
+            }
+            for (table, kind) in targets {
+                let table = table.as_deref();
+                let old_kind = live_owner(&mut self.sql_structure, &schema, table)
+                    .and_then(|old| old.get(kind))
+                    .cloned();
+                if let Some(prefix) = &prefix {
+                    if crate::python::python_bool_opt(old_kind.as_ref()) {
+                        let filtered: Map<String, Value> = old_kind
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .map(|map| {
+                                map.iter()
+                                    .filter(|(key, _)| key.starts_with(prefix.as_str()))
+                                    .map(|(key, value)| (key.clone(), value.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(old) = live_owner(&mut self.sql_structure, &schema, table) {
+                            old[kind] = Value::Object(filtered.clone());
+                        }
+                        if !filtered.is_empty() {
+                            let obj = orm_owner(self.orm_structure_mut(), &schema, table);
+                            if obj.get(kind).is_none() {
+                                obj[kind] = Value::Object(Map::new());
+                            }
+                            let obj_keys: Vec<String> = obj[kind]
+                                .as_object()
+                                .map(|map| map.keys().cloned().collect())
+                                .unwrap_or_default();
+                            let mut remaining: Vec<Value> = filtered
+                                .keys()
+                                .filter(|key| !obj_keys.contains(key))
+                                .map(|key| Value::from(key.as_str()))
+                                .collect();
+                            remaining.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                            if !remaining.is_empty() && self.remove_disabled {
+                                self.warnings.push(format!(
+                                    "{schema}: {kind} still active without allow_removals: {}",
+                                    python_repr(&Value::Array(remaining))
+                                ));
+                            }
+                        }
+                    }
+                }
+                let obj_kind = orm_owner(self.orm_structure_mut(), &schema, table)
+                    .get(kind)
+                    .cloned();
+                let Some(obj_kind) = obj_kind else {
+                    // No declaration means this collection is outside the managed model.
+                    if let Some(old) = live_owner(&mut self.sql_structure, &schema, table)
+                        .and_then(Value::as_object_mut)
+                    {
+                        old.shift_remove(kind);
+                    }
+                    continue;
+                };
+                if !caps.contains(&kind) {
+                    if python_bool(&obj_kind) {
+                        self.record_skipped(kind, &schema, "skipped");
+                    }
+                    if let Some(obj) =
+                        orm_owner(self.orm_structure_mut(), &schema, table).as_object_mut()
+                    {
+                        obj.shift_remove(kind);
+                    }
+                    continue;
+                }
+                if let Some(old) = live_owner(&mut self.sql_structure, &schema, table) {
+                    if python_bool(old) && old.get(kind).is_none() {
+                        old[kind] = Value::Object(Map::new());
+                    }
+                }
+                if kind == "triggers" && !self.read_only_schemas.contains(&schema) {
+                    let names: Vec<String> = obj_kind
+                        .as_object()
+                        .map(|map| map.keys().cloned().collect())
+                        .unwrap_or_default();
+                    for name in names {
+                        let item =
+                            &mut orm_owner(self.orm_structure_mut(), &schema, table)[kind][&name];
+                        let sql = item
+                            .as_object_mut()
+                            .and_then(|map| map.shift_remove("on_change_sql"));
+                        if let Some(sql) = sql.filter(python_bool) {
+                            let item = item.clone();
+                            self.program_hooks.insert(
+                                (schema.clone(), text(&item["table_name"]), name.clone()),
+                                (item, python_str(&sql)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn added_function(&mut self, item: &Value) -> Result<()> {
+        let key = tuple_key(&[&text(&item["schema_name"]), &text(&item["entity_name"])]);
+        let sql = self
+            .db
+            .adapter_ref()
+            .writer()
+            .create_function_sql(item, false)?;
+        *getpath(&mut self.commands, &["db", "functions", &key]) = Value::from(sql);
+        Ok(())
+    }
+
+    pub fn changed_function(&mut self, item: &Value) -> Result<()> {
+        let (schema, name) = (text(&item["schema_name"]), text(&item["entity_name"]));
+        let key = tuple_key(&[&schema, &name]);
+        let old = self.sql_structure["root"]["schemas"][&schema]["functions"][&name].clone();
+        if old["attributes"]["return_type"] != item["attributes"]["return_type"] {
+            if self.remove_disabled {
+                self.record_skipped(
+                    "function_return_type",
+                    &format!(
+                        "({}, {}): explicit removal required",
+                        python_repr_str(&schema),
+                        python_repr_str(&name)
+                    ),
+                    "skipped",
+                );
+                return Ok(());
+            }
+            self.removed_function(&old)?;
+            self.added_function(item)?;
+        } else if item["attributes"]
+            .as_object()
+            .map(|attributes| {
+                attributes
+                    .iter()
+                    .filter(|(field, _)| !matches!(field.as_str(), "volatility" | "security"))
+                    .all(|(field, value)| {
+                        python_eq(value, old["attributes"].get(field).unwrap_or(&Value::Null))
+                    })
+            })
+            .unwrap_or(true)
+        {
+            let sql = self.db.adapter_ref().writer().alter_function_sql(item)?;
+            *getpath(&mut self.commands, &["db", "functions", &key]) = Value::from(sql);
+        } else {
+            let sql = self
+                .db
+                .adapter_ref()
+                .writer()
+                .create_function_sql(item, true)?;
+            *getpath(&mut self.commands, &["db", "functions", &key]) = Value::from(sql);
+        }
+        Ok(())
+    }
+
+    pub fn removed_function(&mut self, item: &Value) -> Result<()> {
+        let key = tuple_key(&[&text(&item["schema_name"]), &text(&item["entity_name"])]);
+        let sql = self.db.adapter_ref().writer().drop_function_sql(item)?;
+        *getpath(&mut self.commands, &["db", "drop_functions", &key]) = Value::from(sql);
+        Ok(())
+    }
+
+    pub fn added_trigger(&mut self, item: &Value) -> Result<()> {
+        let key = tuple_key(&[
+            &text(&item["schema_name"]),
+            &text(&item["table_name"]),
+            &text(&item["entity_name"]),
+        ]);
+        let sql = self.db.adapter_ref().writer().create_trigger_sql(item)?;
+        *getpath(&mut self.commands, &["db", "triggers", &key]) = Value::from(sql);
+        Ok(())
+    }
+
+    pub fn changed_trigger(&mut self, item: &Value) -> Result<()> {
+        self.removed_trigger(item)?;
+        self.added_trigger(item)
+    }
+
+    pub fn removed_trigger(&mut self, item: &Value) -> Result<()> {
+        let key = tuple_key(&[
+            &text(&item["schema_name"]),
+            &text(&item["table_name"]),
+            &text(&item["entity_name"]),
+        ]);
+        let sql = self.db.adapter_ref().writer().drop_trigger_sql(item)?;
+        *getpath(&mut self.commands, &["db", "drop_triggers", &key]) = Value::from(sql);
+        Ok(())
+    }
+
+    /// Backfill after all triggers are ready, once per changed trigger or function.
+    pub fn plan_program_hooks(&mut self) {
+        let Some(commands) = self.commands.get_mut("db") else {
+            return;
+        };
+        for ((schema, table, name), (item, sql)) in &self.program_hooks {
+            let a = &item["attributes"];
+            let function = tuple_key(&[
+                &text(&a["function_schema"]),
+                &format!("{}()", text(&a["function_name"])),
+            ]);
+            let key = tuple_key(&[schema, table, name]);
+            let has = |collection: &str, key: &str| {
+                commands
+                    .get(collection)
+                    .is_some_and(|entries| entries.get(key).is_some())
+            };
+            if has("triggers", &key) || has("functions", &function) {
+                let statement = format!("{};", sql.trim_end().trim_end_matches(';'));
+                setdefault_list(commands, "program_hooks").push(Value::from(statement));
+            }
+        }
+    }
+
     pub fn added_extension(&mut self, item: &Value) -> Result<()> {
         let name = text(&item["entity_name"]);
         let sql = self.db.adapter_ref().struct_create_extension_sql(&name)?;
@@ -335,11 +595,53 @@ impl SqlMigrator<'_, '_> {
     }
 
     pub fn is_empty_column(&mut self, item: &Value) -> Result<bool> {
-        self.db.adapter().struct_is_empty_column(
+        if let Some(checks) = &mut self.conversion_checks {
+            let (schema, table, name) = (
+                text(&item["schema_name"]),
+                text(&item["table_name"]),
+                text(&item["column_name"]),
+            );
+            let actual = self.sql_structure["root"]["schemas"][&schema]["tables"][&table]
+                ["columns"][&name]
+                .clone();
+            let predicate = format!(
+                "{} IS NOT NULL",
+                self.db.adapter_ref().adapt_sql_name(&name)
+            );
+            let (nonnull, _) = checks.add(
+                &schema,
+                &table,
+                &name,
+                &predicate,
+                &actual["attributes"]["dtype"],
+                &item["attributes"]["dtype"],
+            )?;
+            return Ok(nonnull == 0);
+        }
+        let empty = self.db.adapter().struct_is_empty_column(
             &text(&item["schema_name"]),
             &text(&item["table_name"]),
             &text(&item["column_name"]),
-        )
+        )?;
+        if empty {
+            let col = self
+                .db
+                .adapter_ref()
+                .adapt_sql_name(&text(&item["column_name"]));
+            self.guard_conversion(item, &format!("{col} IS NOT NULL"), 0);
+        }
+        Ok(empty)
+    }
+
+    /// Python `_guard_conversion`.
+    fn guard_conversion(&mut self, item: &Value, predicate: &str, expected: i64) {
+        if self.db.adapter_ref().has_execute_guarded_ddl() {
+            let key = (text(&item["schema_name"]), text(&item["table_name"]));
+            self.conversion_guards
+                .entry(key)
+                .or_default()
+                .push((predicate.to_string(), expected));
+        }
     }
 
     pub fn changed_column(
@@ -405,7 +707,9 @@ impl SqlMigrator<'_, '_> {
                 .type_compatibility()
                 .contains(&(before.as_str(), after.as_str()));
             if before == after || compatible {
-                if self.has_capability("conversion_loss_rule") {
+                if before == after && after == "VEC" {
+                    self.change_vector_dimension(item, &column_name)?;
+                } else if self.has_capability("conversion_loss_rule") {
                     self.apply_type_conversion(item, &column_name, &before, &after)?;
                 } else if Self::size_widens(oldvalue, newvalue)? || self.is_empty_column(item)? {
                     self.handle_size_change(item, &column_name)?;
@@ -485,7 +789,11 @@ impl SqlMigrator<'_, '_> {
         newvalue: &Value,
     ) -> Result<()> {
         let (schema_name, table_name) = (text(&item["schema_name"]), text(&item["table_name"]));
-        let reader = self.db.adapter().reader();
+        let reader = if self.conversion_connection {
+            self.db.adapter().conversion_reader()?
+        } else {
+            self.db.adapter().reader()
+        };
         if !reader.reads_generated_expressions() {
             return Ok(());
         }
@@ -571,6 +879,73 @@ impl SqlMigrator<'_, '_> {
             return Ok(false);
         };
         Ok(before.iter().zip(&after).all(|(old, new)| new >= old))
+    }
+
+    /// A dimension is an exact requirement. Never truncate, pad or erase embeddings.
+    fn change_vector_dimension(&mut self, item: &Value, column_name: &str) -> Result<()> {
+        let size = item["attributes"]
+            .get("size")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if python_bool(&size) {
+            let (schema, table) = (text(&item["schema_name"]), text(&item["table_name"]));
+            let (col, full_table) = {
+                let adapter = self.db.adapter_ref();
+                (
+                    adapter.adapt_sql_name(column_name),
+                    format!(
+                        "{}.{}",
+                        adapter.adapt_sql_name(&schema),
+                        adapter.adapt_sql_name(&table)
+                    ),
+                )
+            };
+            let dimension: i64 = python_str(&size).parse().map_err(|_| {
+                Error::ValueError(format!(
+                    "invalid literal for int() with base 10: {}",
+                    python_repr(&size)
+                ))
+            })?;
+            // Unlike a scalar cast, a vector cast with the wrong dimension raises.
+            let predicate = format!("{col} IS NOT NULL AND vector_dims({col}) <> {dimension}");
+            let mismatch = if let Some(checks) = self.conversion_checks.as_mut() {
+                let (mismatch, _) = checks.add(
+                    &schema,
+                    &table,
+                    column_name,
+                    &predicate,
+                    &Value::from("VEC"),
+                    &Value::from("VEC"),
+                )?;
+                mismatch != 0
+            } else {
+                let rows = self.db.execute(
+                    &format!("SELECT EXISTS (SELECT 1 FROM {full_table} WHERE {predicate})"),
+                    &[],
+                )?;
+                self.db.commit()?;
+                let mismatch = rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .is_some_and(python_bool);
+                if !mismatch {
+                    self.guard_conversion(item, &predicate, 0);
+                }
+                mismatch
+            };
+            if mismatch {
+                self.record_skipped(
+                    "alter_column_type",
+                    &format!(
+                        "{schema}.{table}.{column_name}: incompatible vector dimension {}; regenerate embeddings before resizing",
+                        python_str(&size)
+                    ),
+                    "skipped",
+                );
+                return Ok(());
+            }
+        }
+        self.handle_size_change(item, column_name)
     }
 
     /// Python `_handle_size_change`.
@@ -750,16 +1125,29 @@ impl SqlMigrator<'_, '_> {
             let exact = format!("({converted})::{old_sql_type} IS NOT DISTINCT FROM {column}");
             (converted, exact)
         };
-        let rows = self.db.execute(
-            &format!(
-                "SELECT count(CASE WHEN NOT ({exact}) THEN 1 END), count(CASE WHEN {column} IS NULL THEN 1 END) FROM {full_table}"
-            ),
-            &[],
-        )?;
-        self.db.commit()?;
-        let row = rows.first().cloned().unwrap_or_default();
-        let lost = row.first().and_then(Value::as_i64).unwrap_or_default();
-        let nulls = row.get(1).and_then(Value::as_i64).unwrap_or_default();
+        let (lost, nulls) = if let Some(checks) = self.conversion_checks.as_mut() {
+            checks.add(
+                &schema_name,
+                &table_name,
+                column_name,
+                &format!("NOT ({exact})"),
+                &Value::from(oldvalue),
+                &Value::from(newvalue),
+            )?
+        } else {
+            let rows = self.db.execute(
+                &format!(
+                    "SELECT count(CASE WHEN NOT ({exact}) THEN 1 END), count(CASE WHEN {column} IS NULL THEN 1 END) FROM {full_table}"
+                ),
+                &[],
+            )?;
+            self.db.commit()?;
+            let row = rows.first().cloned().unwrap_or_default();
+            let lost = row.first().and_then(Value::as_i64).unwrap_or_default();
+            let nulls = row.get(1).and_then(Value::as_i64).unwrap_or_default();
+            self.guard_conversion(item, &format!("NOT ({exact})"), lost);
+            (lost, nulls)
+        };
         let change_type = if alter_using {
             None
         } else {
@@ -914,8 +1302,8 @@ impl SqlMigrator<'_, '_> {
         &mut self,
         item: &mut Value,
         changed_attribute: &str,
-        _oldvalue: &Value,
-        _newvalue: &Value,
+        oldvalue: &Value,
+        newvalue: &Value,
     ) -> Result<()> {
         let (schema, table) = (text(&item["schema_name"]), text(&item["table_name"]));
         getitem(self.table_dict(&schema, &table), "indexes");
@@ -931,6 +1319,17 @@ impl SqlMigrator<'_, '_> {
             .filter(|name| !name.is_empty())
             .unwrap_or(&entity_name)
             .to_string();
+        if changed_attribute == "opclasses" {
+            // A nested diff can report several changed keys for one replacement.
+            let warning = format!(
+                "Rebuilding index {schema}.{old_name}: opclasses {} -> {}",
+                python_or_empty(oldvalue),
+                python_or_empty(newvalue)
+            );
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
         if self.ignore_constraint_name {
             new_name = old_name.clone();
             if changed_attribute == "index_name" {
@@ -1380,6 +1779,10 @@ impl SqlMigrator<'_, '_> {
             attributes.get("with_options").and_then(Value::as_object),
             get_str(attributes, "tablespace"),
             get_str(attributes, "where"),
+            attributes
+                .get("opclasses")
+                .filter(|opclasses| python_bool(opclasses))
+                .and_then(Value::as_object),
         )
     }
 
@@ -1391,5 +1794,47 @@ impl SqlMigrator<'_, '_> {
             adapter.adapt_sql_name(&text(&item["schema_name"])),
             adapter.adapt_sql_name(&text(&item["table_name"]))
         )
+    }
+}
+
+/// Python dict key of a tuple, such as `(schema_name, entity_name)`. A JSON
+/// dict cannot hold a tuple: the key is the JSON text of the tuple items.
+pub fn tuple_key(parts: &[&str]) -> String {
+    serde_json::to_string(parts).expect("strings serialize")
+}
+
+/// Python `f"{value or {}}"`.
+fn python_or_empty(value: &Value) -> String {
+    if python_bool(value) {
+        python_str_or_repr(value)
+    } else {
+        "{}".to_string()
+    }
+}
+
+/// Python `str(value)`: a string as is, a container as its repr.
+fn python_str_or_repr(value: &Value) -> String {
+    match value {
+        Value::Array(_) | Value::Object(_) => python_repr(value),
+        other => python_str(other),
+    }
+}
+
+/// Python `self.sqlStructure['root']['schemas'][schema]` or its table; `None`
+/// where Python reads the detached `{}` of a `.get(..., {})` chain.
+fn live_owner<'v>(sql: &'v mut Value, schema: &str, table: Option<&str>) -> Option<&'v mut Value> {
+    let owner = sql.get_mut("root")?.get_mut("schemas")?.get_mut(schema)?;
+    match table {
+        None => Some(owner),
+        Some(table) => owner.get_mut("tables")?.get_mut(table),
+    }
+}
+
+/// The ormStructure schema, or one of its tables.
+fn orm_owner<'v>(orm: &'v mut Value, schema: &str, table: Option<&str>) -> &'v mut Value {
+    let owner = &mut orm["root"]["schemas"][schema];
+    match table {
+        None => owner,
+        Some(table) => &mut owner["tables"][table],
     }
 }

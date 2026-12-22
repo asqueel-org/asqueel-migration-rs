@@ -1,8 +1,8 @@
 //! Python `writers.pg_writer`: PostgreSQL SQL writer.
 
 use crate::exceptions::{Error, Result};
-use crate::python::python_str;
-use crate::structures::strings;
+use crate::python::{python_bool, python_str};
+use crate::structures::{strings, validate_opclasses, vector_dimension};
 use crate::writers::base_writer::{BaseWriter, TypeConversions};
 use serde_json::{Map, Value};
 
@@ -208,14 +208,18 @@ pub const BASE_TYPE_CONVERSIONS: TypeConversions = PG_TYPE_CONVERSIONS.split_at(
 const CAPABILITIES: &[&str] = &[
     "extensions",
     "event_triggers",
+    "functions",
+    "triggers",
     "comments",
     "serial4",
+    "vector",
     "foreign_keys",
     "table_constraints",
     "fk_deferrable",
     "index_where",
     "index_method",
     "index_tablespace",
+    "index_opclasses",
     "index_with_options",
     "alter_column_type",
     "drop_constraint",
@@ -235,6 +239,25 @@ pub fn rev_types_dict(table: &[(&str, &'static str)], dtype: &str) -> Result<&'s
 pub struct PgWriter;
 
 impl PgWriter {
+    fn program_literal(text: &str) -> String {
+        format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+    }
+
+    fn function_name(&self, item: &Value) -> String {
+        let attrs = &item["attributes"];
+        let signature = attrs
+            .get("identity_arguments")
+            .unwrap_or(&attrs["arguments"]);
+        let entity_name = python_str(&item["entity_name"]);
+        let suffix = format!("({})", python_str(signature));
+        let name = entity_name.strip_suffix(&suffix).unwrap_or(&entity_name);
+        format!(
+            "{}.{}",
+            self.quote_identifier(&python_str(&item["schema_name"])),
+            self.quote_identifier(name)
+        )
+    }
+
     fn comment_literal(&self, comment: Option<&str>) -> String {
         match comment {
             None => "NULL".to_string(),
@@ -260,7 +283,101 @@ impl BaseWriter for PgWriter {
         CAPABILITIES
     }
 
+    fn create_function_sql(&self, item: &Value, replace: bool) -> Result<String> {
+        let a = &item["attributes"];
+        let verb = if replace {
+            "CREATE OR REPLACE"
+        } else {
+            "CREATE"
+        };
+        Ok(format!(
+            "{verb} FUNCTION {}({}) RETURNS {} LANGUAGE {} {} SECURITY {} AS {};",
+            self.function_name(item),
+            python_str(&a["arguments"]),
+            python_str(&a["return_type"]),
+            self.quote_identifier(&python_str(&a["language"])),
+            python_str(&a["volatility"]),
+            python_str(&a["security"]),
+            Self::program_literal(&python_str(&a["body"]))
+        ))
+    }
+
+    fn alter_function_sql(&self, item: &Value) -> Result<String> {
+        let a = &item["attributes"];
+        let signature = a.get("identity_arguments").unwrap_or(&a["arguments"]);
+        Ok(format!(
+            "ALTER FUNCTION {}({}) {} SECURITY {};",
+            self.function_name(item),
+            python_str(signature),
+            python_str(&a["volatility"]),
+            python_str(&a["security"])
+        ))
+    }
+
+    fn drop_function_sql(&self, item: &Value) -> Result<String> {
+        let a = &item["attributes"];
+        let signature = a.get("identity_arguments").unwrap_or(&a["arguments"]);
+        Ok(format!(
+            "DROP FUNCTION {}({});",
+            self.function_name(item),
+            python_str(signature)
+        ))
+    }
+
+    fn drop_trigger_sql(&self, item: &Value) -> Result<String> {
+        let q = |name: &Value| self.quote_identifier(&python_str(name));
+        Ok(format!(
+            "DROP TRIGGER {} ON {}.{};",
+            q(&item["entity_name"]),
+            q(&item["schema_name"]),
+            q(&item["table_name"])
+        ))
+    }
+
+    fn create_trigger_sql(&self, item: &Value) -> Result<String> {
+        let q = |name: &Value| self.quote_identifier(&python_str(name));
+        let a = &item["attributes"];
+        let name = q(&item["entity_name"]);
+        let target = format!("{}.{}", q(&item["schema_name"]), q(&item["table_name"]));
+        let function = format!("{}.{}", q(&a["function_schema"]), q(&a["function_name"]));
+        let events = strings(&a["events"]).join(" OR ");
+        let args = strings(&a["arguments"])
+            .iter()
+            .map(|arg| Self::program_literal(arg))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let when = match a.get("condition") {
+            Some(condition) if python_bool(condition) => {
+                format!(" WHEN ({})", python_str(condition))
+            }
+            _ => String::new(),
+        };
+        let mut sql = format!(
+            "CREATE TRIGGER {name} {} {events} ON {target} FOR EACH {}{when} EXECUTE FUNCTION {function}({args});",
+            python_str(&a["timing"]),
+            python_str(&a["for_each"])
+        );
+        let enabled = python_str(&a["enabled"]);
+        if enabled != "O" {
+            let mode = match enabled.as_str() {
+                "D" => "DISABLE",
+                "A" => "ENABLE ALWAYS",
+                "R" => "ENABLE REPLICA",
+                other => return Err(Error::SqlMigrationError(format!("KeyError: '{other}'"))),
+            };
+            sql.push_str(&format!("\nALTER TABLE {target} {mode} TRIGGER {name};"));
+        }
+        Ok(sql)
+    }
+
     fn column_sql_type(&self, dtype: &str, size: Option<&str>) -> Result<String> {
+        if dtype == "VEC" {
+            let dimension = vector_dimension(&size.map_or(Value::Null, Value::from))?;
+            return Ok(match dimension {
+                Some(dimension) => format!("vector({dimension})"),
+                None => "vector".to_string(),
+            });
+        }
         let mut dtype = dtype;
         let mut size = size.filter(|size| !size.is_empty());
         if dtype != "N" {
@@ -474,28 +591,41 @@ impl BaseWriter for PgWriter {
         with_options: Option<&Map<String, Value>>,
         tablespace: Option<&str>,
         where_: Option<&str>,
+        opclasses: Option<&Map<String, Value>>,
     ) -> Result<String> {
         let empty = Map::new();
         let with_options = with_options.unwrap_or(&empty);
         let method = method.filter(|text| !text.is_empty()).unwrap_or("btree");
         let q = |name: &str| self.quote_identifier(name);
-        let column_list = match columns {
-            Value::Object(map) => {
-                let mut column_defs = Vec::new();
-                for (column, order) in map {
-                    match order.as_str().filter(|text| !text.is_empty()) {
-                        Some(order) => column_defs.push(format!("{} {order}", q(column))),
-                        None => column_defs.push(q(column)),
-                    }
-                }
-                column_defs.join(", ")
-            }
+        let columns: Map<String, Value> = match columns {
+            Value::Object(map) => map.clone(),
+            // Python `dict.fromkeys(columns)`.
             _ => strings(columns)
-                .iter()
-                .map(|col| q(col))
-                .collect::<Vec<_>>()
-                .join(", "),
+                .into_iter()
+                .map(|column| (column, Value::Null))
+                .collect(),
         };
+        let opclasses = opclasses.unwrap_or(&empty);
+        let column_names: Vec<String> = columns.keys().cloned().collect();
+        validate_opclasses(&column_names, &Value::Object(opclasses.clone()))?;
+        let mut column_defs = Vec::new();
+        for (column, order) in &columns {
+            let mut parts = vec![q(column)];
+            if let Some(opclass) = opclasses.get(column) {
+                parts.push(
+                    python_str(opclass)
+                        .split('.')
+                        .map(q)
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+            if let Some(order) = order.as_str().filter(|text| !text.is_empty()) {
+                parts.push(order.to_string());
+            }
+            column_defs.push(parts.join(" "));
+        }
+        let column_list = column_defs.join(", ");
         let with_parts: Vec<String> = with_options
             .iter()
             .map(|(key, value)| format!("{key} = {}", python_str(value)))
