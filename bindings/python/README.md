@@ -14,10 +14,10 @@ migrate(db, structure)
 ## Install
 
 ```bash
-pip install 'asqueel-migration[rust]'
+pip install asqueel-migration asqueel-migration-engine
 ```
 
-The extra installs `asqueel-migration-engine` 0.5.x. asqueel-migration checks the version and the contract `asqueel-migration/1` when it loads the engine. A missing or incompatible engine gives a `SqlMigrationError` with the install command. There is no fallback to the Python engine.
+Install the 0.5.x engine alongside asqueel-migration 0.7.0. asqueel-migration checks the version and the contract `asqueel-migration/1` when it loads the engine. A missing or incompatible engine gives a `SqlMigrationError` with the install command. There is no fallback to the Python engine.
 
 ## Connections
 

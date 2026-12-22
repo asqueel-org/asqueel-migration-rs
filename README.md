@@ -90,7 +90,7 @@ The callers select the engine explicitly: `database_for(..., engine="rust")` in 
 
 ## Parity tests
 
-The parity scripts run the Python reference and the Rust port on the same databases. They need a Python environment with `asqueel-migration[postgresql]` 0.4.0. Build the test harness first:
+The parity scripts run the Python reference and the Rust port on the same databases. They need a Python environment with `asqueel-migration[postgresql]` 0.7.0. Build the test harness first:
 
 ```sh
 cargo build --example service

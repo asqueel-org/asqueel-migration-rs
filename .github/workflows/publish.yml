@@ -1,5 +1,4 @@
-name: Publish to crates.io
-
+name: Publish Rust and native bindings
 on:
   push:
     tags: ['v*']
@@ -8,53 +7,124 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  prepare:
     if: github.repository == 'asqueel-org/asqueel-migration-rs'
     runs-on: ubuntu-latest
-    environment:
-      name: release
-      url: https://crates.io/crates/asqueel-migration
     permissions:
-      id-token: write
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Check that the tag is the Cargo.toml version
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME is not v$version"; exit 1; }
-      # Before crates.io: a tag without its CHANGELOG.md section stops here.
-      - name: Extract the changelog section of the tag
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Verify release and recover the tested packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {on=1; next}
-            on && /^## \[/ {exit} on {print}' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
-          test -s "$RUNNER_TEMP/release-notes.md" || { echo "CHANGELOG.md has no section for $version"; exit 1; }
-      - uses: actions/upload-artifact@v4
+          test "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="asqueel-migration").version')" = "$version"
+          git merge-base --is-ancestor HEAD origin/main
+          bash .github/releases/bindings.sh
+          awk -v v="$version" 'index($0, "## [" v "]")==1 {on=1; next}
+            on && /^## \[/ {exit} on {print}' CHANGELOG.md > "$RUNNER_TEMP/packages/release-notes.md"
+          test -s "$RUNNER_TEMP/packages/release-notes.md"
+          cp ".github/releases/$version.sha256" "$RUNNER_TEMP/packages/SHA256SUMS"
+      - uses: actions/upload-artifact@v7.0.2
         with:
-          name: release-notes
-          path: ${{ runner.temp }}/release-notes.md
-      # Trusted Publishing: crates.io gives a short-lived token to this workflow.
+          name: packages
+          path: ${{ runner.temp }}/packages/
+          retention-days: 7
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "3"
+      CXXFLAGS: "-g0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: bash .github/workflows/metrics.sh start
+      - run: rustup update stable --no-self-update && rustc -V && cargo -V
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      - run: cargo publish
+      - run: cargo publish --locked -p asqueel-migration
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: cd target/package && sha256sum *.crate | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: crate
+          path: target/package/*.crate
+          retention-days: 7
+          if-no-files-found: error
+      - if: always()
+        run: bash .github/workflows/metrics.sh stop
 
   github-release:
     needs: publish
-    if: github.repository == 'asqueel-org/asqueel-migration-rs'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
-          name: release-notes
-      - name: Create the GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+          name: packages
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: crate
+      - env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create '${{ github.ref_name }}' \
-            --repo='${{ github.repository }}' \
-            --title='asqueel-migration ${{ github.ref_name }}' \
-            --notes-file=release-notes.md
+          sha256sum *.crate >> SHA256SUMS
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title="asqueel-migration $GITHUB_REF_NAME" --notes-file=release-notes.md \
+            SHA256SUMS *.crate *.whl *.tgz
+
+  pypi:
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages
+      - run: sha256sum --check SHA256SUMS && mkdir dist && mv *.whl dist/
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  npm:
+    needs: github-release
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: current
+          package-manager-cache: false
+      - name: Publish platform packages before the wrapper
+        run: |
+          sha256sum --check SHA256SUMS
+          npm install -g npm@latest --ignore-scripts
+          node -v && npm -v
+          for package in *-darwin-arm64-*.tgz *-linux-x64-gnu-*.tgz "asqueel-asqueel-migration-engine-${GITHUB_REF_NAME#v}.tgz"; do
+            name=$(tar xOf "$package" package/package.json | jq -r .name)
+            ref="$name@${GITHUB_REF_NAME#v}"
+            if ! npm view "$ref" dist.integrity >/dev/null 2>&1; then
+              npm publish "./$package" --access public --ignore-scripts
+            fi
+            test "$(npm view "$ref" dist.integrity)" = "sha512-$(openssl dgst -sha512 -binary "$package" | openssl base64 -A)"
+          done
