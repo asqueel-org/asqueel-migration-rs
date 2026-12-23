@@ -87,6 +87,7 @@
           "type": "object",
           "properties": {
             "pkeys": {"type": ["string", "null"]},
+            "relation_keys": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
             "comment": {"type": "string"}
           },
           "additionalProperties": false

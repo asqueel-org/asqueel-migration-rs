@@ -498,6 +498,9 @@ impl BaseReader for PgReader {
                 let default = col.shift_remove("sqldefault").unwrap_or(Value::Null);
                 col.insert("_pg_default".to_string(), default);
             }
+            if data_type.as_str() == Some("citext") {
+                col["sql_type"] = Value::from("citext");
+            }
             let dtype = PG_TYPES_DICT
                 .iter()
                 .find(|(name, _)| Some(*name) == col["dtype"].as_str())
