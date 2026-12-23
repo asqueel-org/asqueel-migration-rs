@@ -7,11 +7,7 @@ name: Bindings
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-
+    branches: ['ci/arm-recovery-051']
 permissions:
   actions: read
   contents: read
@@ -23,33 +19,48 @@ env:
   CXXFLAGS: "-g0"
 
 jobs:
-  candidate:
-    runs-on: ubuntu-latest
-    outputs:
-      reuse: ${{ steps.source.outputs.reuse }}
+  verified-inputs:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      matrix:
+        file: [wheel-x86_64-unknown-linux-gnu, addon-linux-x64-gnu, npm-shared]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - id: source
-        run: bash .github/releases/bindings.sh --ci
-        env:
+      - env:
           GH_TOKEN: ${{ github.token }}
-
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/51398821808 --jq .head_sha)" = "d7102c20a831713c63ccf91676c0f2fba3a6f693"
+          git diff --exit-code d7102c20a831713c63ccf91676c0f2fba3a6f693 HEAD -- . ':!.github/workflows'
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51398821808
+          name: ${{ matrix.file }}
+          path: recovered
+      - run: |
+          cd recovered
+          if test -f SHA256SUMS; then sha256sum --check SHA256SUMS; fi
+          sha256sum *
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.file }}
+          path: recovered/
+          if-no-files-found: error
+          retention-days: 7
   python-wheel:
-    needs: candidate
-    if: needs.candidate.outputs.reuse != 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             manylinux: "off"
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            # DuckDB 2.0 needs a C++17 compiler: manylinux_2_28 has GCC 14.
-            manylinux: "2_28"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -80,12 +91,12 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
 
   python-smoke:
-    needs: python-wheel
+    needs: [python-wheel,verified-inputs]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -111,18 +122,13 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
 
   node-addon:
-    needs: candidate
-    if: needs.candidate.outputs.reuse != 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             platform: darwin-arm64
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            platform: linux-x64-gnu
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -170,12 +176,12 @@ jobs:
         run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
 
   node-smoke:
-    needs: node-addon
+    needs: [node-addon,verified-inputs]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             platform: darwin-arm64
           - os: ubuntu-24.04
             platform: linux-x64-gnu
