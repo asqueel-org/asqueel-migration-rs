@@ -6,6 +6,14 @@ All notable changes to asqueel-migration (Rust) are recorded here. The format fo
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-23
+
+### Fixed
+
+- Reject declared and physical PostgreSQL `citext` keys before planning DDL.
+  Check both ends of relations, including logical and virtual keys listed in
+  `relation_keys`. Descriptive columns remain supported.
+
 ## [0.5.0] — 2026-12-22
 
 - Use `migration_plan` and `migrate` to review and execute schema changes.
