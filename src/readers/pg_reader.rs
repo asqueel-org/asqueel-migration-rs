@@ -499,7 +499,7 @@ impl BaseReader for PgReader {
                 col.insert("_pg_default".to_string(), default);
             }
             if data_type.as_str() == Some("citext") {
-                col["sql_type"] = Value::from("citext");
+                col.insert("sql_type".into(), Value::from("citext"));
             }
             let dtype = PG_TYPES_DICT
                 .iter()
