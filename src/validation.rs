@@ -62,6 +62,12 @@ impl StructureValidator {
         }
         self.check_formal_schema(&normalized);
         self.check_root(&normalized["root"]);
+        if self.errors.is_empty() {
+            self.errors.extend(crate::key_types::errors(
+                &normalized,
+                &crate::key_types::keys(&normalized),
+            ));
+        }
         if !self.errors.is_empty() {
             return Err(Error::SqlValidationError {
                 errors: self.errors.clone(),

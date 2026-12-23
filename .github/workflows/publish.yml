@@ -51,16 +51,16 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - run: bash .github/workflows/metrics.sh start
       - run: rustup update stable --no-self-update && rustc -V && cargo -V
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
         id: auth
       - run: cargo publish --locked -p asqueel-migration
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - run: cd target/package && sha256sum *.crate | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bash .github/releases/verify-crate.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: crate
-          path: target/package/*.crate
+          path: ${{ runner.temp }}/registry/*.crate
           retention-days: 7
           if-no-files-found: error
       - if: always()

@@ -336,7 +336,8 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             .chain(&self.tenant_schemas)
             .cloned()
             .collect();
-        self.extract_sql(Some(&schemas))
+        self.extract_sql(Some(&schemas))?;
+        crate::key_types::check(&mut self.orm_structure, &mut self.sql_structure)
     }
 
     /// Restore a fresh working copy of the caller-injected source.

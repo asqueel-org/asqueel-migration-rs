@@ -18,6 +18,15 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v7.0.1
       - run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" start
@@ -26,5 +35,9 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # The parity scripts in tests/ need Python, Node and Docker. They do not run here.
       - run: cargo test --locked
+        env:
+          ASQUEEL_PG_HOST: 127.0.0.1
+          ASQUEEL_PG_PORT: "5432"
+          ASQUEEL_PG_USER: postgres
       - if: always()
         run: bash .github/workflows/metrics.sh stop

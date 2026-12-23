@@ -134,3 +134,17 @@ cd tests
 LC_ALL=en_US.UTF-8 python engine_parity.py sqlite duckdb postgres mysql mssql
 LC_ALL=en_US.UTF-8 python binding_parity.py
 ```
+
+### PostgreSQL key types
+
+**`citext` is forbidden in primary keys and at either end of a relation,
+including virtual relations.** This applies to every component of a composite
+key, including nullable columns. Use `text` for the key. A descriptive column
+may still use PostgreSQL `citext`.
+
+Migration checks the live PostgreSQL type before planning any DDL, even
+when the application describes the column as `T`. The table attribute
+`relation_keys` lists physical column names used as logical or virtual keys
+without a foreign key constraint. This validation hint creates no constraint
+or index. A mismatch stops the migration, even with `force`. Review the
+application's equality rules and existing data before changing a physical type.

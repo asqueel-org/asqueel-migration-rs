@@ -347,3 +347,39 @@ fn migrate_inside_the_caller_transaction() {
         "the caller rollback undoes the migration"
     );
 }
+
+#[test]
+fn citext_relation_keys_are_rejected_before_ddl() {
+    let Some(pg) = Pg::new("citext") else { return };
+    let mut db = pg.database();
+    pg.other()
+        .batch_execute("CREATE EXTENSION citext; ALTER TABLE app.items ALTER COLUMN a TYPE citext")
+        .unwrap();
+    let mut target = model("T", &["items"]);
+    assert_eq!(
+        db.migration_plan(&target, false, false, false, false, true)
+            .unwrap()["empty"],
+        json!(true)
+    );
+    target["root"]["schemas"]["app"]["tables"]["items"]["attributes"]["relation_keys"] =
+        json!(["a"]);
+    for force in [true, false] {
+        let err = db
+            .migration_plan(&target, false, false, force, false, true)
+            .unwrap_err();
+        assert!(err.to_string().contains("app.items.a: citext"), "{err}");
+    }
+    pg.other()
+        .batch_execute("ALTER TABLE app.items ALTER COLUMN a TYPE text")
+        .unwrap();
+    assert_eq!(
+        db.migration_plan(&target, false, false, false, false, true)
+            .unwrap()["empty"],
+        json!(true)
+    );
+    pg.other().batch_execute("ALTER TABLE app.items ALTER COLUMN b TYPE citext; ALTER TABLE app.items ADD PRIMARY KEY(b)").unwrap();
+    let err = db
+        .migration_plan(&target, false, false, false, false, true)
+        .unwrap_err();
+    assert!(err.to_string().contains("app.items.b: citext"), "{err}");
+}

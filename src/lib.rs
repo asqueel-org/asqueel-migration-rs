@@ -15,6 +15,7 @@ pub mod driver_error;
 pub mod exceptions;
 pub mod executor;
 pub mod json_producer;
+mod key_types;
 pub mod migrator;
 pub mod python;
 pub mod readers;
