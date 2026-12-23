@@ -56,11 +56,11 @@ jobs:
       - run: cargo publish --locked -p asqueel-migration
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-      - run: cd target/package && sha256sum *.crate | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: bash .github/releases/verify-crate.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: crate
-          path: target/package/*.crate
+          path: ${{ runner.temp }}/registry/*.crate
           retention-days: 7
           if-no-files-found: error
       - if: always()
