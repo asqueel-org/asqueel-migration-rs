@@ -6,6 +6,15 @@ All notable changes to asqueel-migration (Rust) are recorded here. The format fo
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-31
+
+### Fixed
+
+- Preserve the unique flag when reading SQLite indexes.
+- Match explicitly declared MySQL unique indexes by name and ordered
+  columns without counting the same object again as a constraint.
+- Avoid redundant index recreation after a successful migration or retry.
+
 ## [0.5.1] — 2026-12-23
 
 ### Fixed

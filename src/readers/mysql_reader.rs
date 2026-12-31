@@ -471,6 +471,51 @@ impl BaseReader for MysqlReader {
         Ok(constraints)
     }
 
+    fn match_unique_indexes(
+        &self,
+        desired: &Value,
+        constraints: &mut TableMap,
+        indexes: &mut TableMap,
+    ) {
+        // MySQL reports explicit unique indexes twice. Keep real index
+        // attributes (including DESC) for the ordinary diff.
+        for (key, actual) in indexes {
+            let Some(unique) = constraints
+                .get_mut(key)
+                .and_then(|c| c.get_mut("UNIQUE"))
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let (schema, table) = key;
+            let target = &desired["root"]["schemas"][schema]["tables"][table];
+            let Some(specs) = target["indexes"].as_object() else {
+                continue;
+            };
+            for item in specs.values() {
+                let attrs = &item["attributes"];
+                let Some(name) = attrs["index_name"].as_str() else {
+                    continue;
+                };
+                let Some(index) = actual.get_mut(name) else {
+                    continue;
+                };
+                if attrs["unique"] == true
+                    && unique.contains_key(name)
+                    && index["unique"] == true
+                    && index["constraint_type"] == "UNIQUE"
+                    && attrs["columns"]
+                        .as_object()
+                        .zip(index["columns"].as_object())
+                        .is_some_and(|(a, b)| a.keys().eq(b.keys()))
+                {
+                    unique.shift_remove(name);
+                    index["constraint_type"] = Value::Null;
+                }
+            }
+        }
+    }
+
     fn fetch_indexes(&mut self, schemas: &[String]) -> Result<TableMap> {
         let mut indexes = TableMap::new();
         for row in self.fetch(INDEXES_SQL, Some(schemas))? {

@@ -110,6 +110,24 @@ pub trait BaseReader {
 
     /// Read the database and return its normalized JSON structure.
     fn get_json_struct(&mut self, dbname: &str, schemas: Option<&[String]>) -> Result<Value> {
+        self.get_json_struct_for_model(dbname, schemas, &Value::Null)
+    }
+
+    /// Resolve catalogs that report a UNIQUE object as both constraint and index.
+    fn match_unique_indexes(
+        &self,
+        _desired: &Value,
+        _constraints: &mut TableMap,
+        _indexes: &mut TableMap,
+    ) {
+    }
+
+    fn get_json_struct_for_model(
+        &mut self,
+        dbname: &str,
+        schemas: Option<&[String]>,
+        desired: &Value,
+    ) -> Result<Value> {
         let fields = self.fields();
         fields.json_structure = new_structure_root(Value::from(dbname));
         fields.column_unique_objects = IndexMap::new();
@@ -143,6 +161,9 @@ pub trait BaseReader {
         }
         if let Some(data) = base_structure {
             self.process_base_structure(data, &schemas)?;
+        }
+        if let (Some(c), Some(i)) = (&mut constraints, &mut indexes) {
+            self.match_unique_indexes(desired, c, i);
         }
         if let Some(data) = constraints {
             self.process_constraints(data)?;

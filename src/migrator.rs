@@ -599,7 +599,8 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
         } else {
             self.db.adapter().reader()
         };
-        self.sql_structure = reader.get_json_struct(&dbname, schemas)?;
+        self.sql_structure =
+            reader.get_json_struct_for_model(&dbname, schemas, &self.orm_structure)?;
         let fields = reader.fields();
         self.column_unique_objects = fields.column_unique_objects.clone();
         let column_unique_indexes = fields.column_unique_indexes.clone();
