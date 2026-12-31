@@ -5,6 +5,7 @@ version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | sel
 case "$version" in
   0.5.0) revision=7a01f215032cd8cf96c5d24b7c0f2b6e44bc3895; run=50977462856 ;;
   0.5.1) revision=0369e7508b6c0614585ca81f4557d41fb17b67f3; run=51406353625 ;;
+  0.5.2) revision=131112c03a5e68564eb378c50c271837ae652888; run=52948038700 ;;
   *) if [[ ${1:-} == --ci ]]; then exit 0; fi; exit 1 ;;
 esac
 if [[ ${1:-} == --ci ]]; then

@@ -814,7 +814,7 @@ impl BaseReader for SqliteReader<'_> {
                     indexes.entry(table_key.clone()).or_default().insert(
                         index_name,
                         json!({
-                            "unique": false,
+                            "unique": crate::python::python_bool(unique),
                             "columns": columns,
                             "constraint_type": constraint_type,
                             "where": where_,
