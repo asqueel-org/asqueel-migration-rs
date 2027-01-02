@@ -7,6 +7,7 @@ case "$version" in
   0.5.1) revision=0369e7508b6c0614585ca81f4557d41fb17b67f3; run=51406353625 ;;
   0.5.2) revision=131112c03a5e68564eb378c50c271837ae652888; run=52948038700 ;;
   0.5.3) revision=2fca059f424b68f92aa314ecb0dd9d5f9be8f02d; run=53294002906 ;;
+  0.5.4) revision=43dd22d0febeed6020ec4d5cf6a643a3e77d0310; run=53299584483 ;;
   *) if [[ ${1:-} == --ci ]]; then exit 0; fi; exit 1 ;;
 esac
 if [[ ${1:-} == --ci ]]; then
@@ -14,6 +15,7 @@ if [[ ${1:-} == --ci ]]; then
   git diff --quiet "$revision" HEAD -- . ':!.github' ':!CHANGELOG.md' ':!README.md' ':!bindings/python/README.md' || exit 0
   available=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired == false)] | length')
   [[ "$available" == 5 ]] || exit 0
+  echo "binding_run=$run" >> "$GITHUB_OUTPUT"
   echo "reuse=true" >> "$GITHUB_OUTPUT"
 fi
 git diff --exit-code "$revision" HEAD -- . ':!.github' ':!CHANGELOG.md' ':!README.md' ':!bindings/python/README.md'

@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       reuse: ${{ steps.source.outputs.reuse }}
+      binding_run: ${{ steps.source.outputs.binding_run }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -211,3 +212,52 @@ jobs:
         run: bun smoke.mjs
       - if: always()
         run: bash "$GITHUB_WORKSPACE/.github/workflows/metrics.sh" stop
+
+  postgres-wheel:
+    needs: candidate
+    if: needs.candidate.outputs.reuse == 'true' && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      GNR_TEST_PG_PASSWORD: postgres
+    services:
+      vector:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+      plain:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: asqueel-org/asqueel-migration
+          ref: eba59a5ff3a47bbf736f3a08811b12fe3e713ef2
+          path: reference
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: wheel-x86_64-unknown-linux-gnu
+          path: native
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.candidate.outputs.binding_run }}
+      - name: Exercise the exact candidate wheel with and without pgvector
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="asqueel-migration").version')
+          grep 'manylinux.*whl$' ".github/releases/$version.sha256" >native/checked
+          (cd native && sha256sum -c checked)
+          python -m pip install native/*.whl './reference[postgresql,validation,rust]' asqueel pytest
+          python -m pip check
+          python -c "from importlib.metadata import version; assert version('asqueel-migration-engine') == '$version'; print(version('asqueel'))"
+          cd reference
+          python -m pytest -o addopts= -q tests/test_vec.py tests/test_capabilities.py scripts/check_pgvector.py
