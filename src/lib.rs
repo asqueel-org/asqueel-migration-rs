@@ -4,6 +4,7 @@
 //! functions, steps and names. A name changes only for the Rust convention.
 
 pub mod adapters;
+mod calendar;
 pub mod cli;
 pub mod command_builder;
 pub mod contract;

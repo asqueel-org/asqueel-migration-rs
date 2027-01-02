@@ -6,6 +6,16 @@ All notable changes to asqueel-migration (Rust) are recorded here. The format fo
 
 ## [Unreleased]
 
+## [0.5.3] — 2027-01-02
+
+### Added
+
+- Plan civil calendar data with `root.days`. Fill missing dates in batches,
+  including leap days and ISO week boundaries. Verify the reviewed plan
+  and check physical date bounds on all five backends.
+- Read fresh MySQL snapshots when verifying calendar repairs. SQLite and
+  DuckDB reject changes to existing calendar checks that need a table rebuild.
+
 ## [0.5.2] — 2026-12-31
 
 ### Fixed

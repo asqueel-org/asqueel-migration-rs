@@ -22,6 +22,14 @@
       "properties": {
         "entity": {"const": "db"},
         "entity_name": {"type": "string", "minLength": 1},
+        "days": {
+          "type": "object", "additionalProperties": false,
+          "required": ["start_year", "end_year"],
+          "properties": {
+            "start_year": {"type": "integer", "minimum": 1000, "maximum": 9999},
+            "end_year": {"type": "integer", "minimum": 1000, "maximum": 9999}
+          }
+        },
         "program_prefix": {"type": "string", "minLength": 1},
         "schemas": {
           "type": "object",

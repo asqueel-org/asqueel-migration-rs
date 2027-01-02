@@ -1,6 +1,6 @@
 [package]
 name = "asqueel-migration"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust engine of the Asqueel migrator, a translation of asqueel-migration 0.6.1"
@@ -20,6 +20,7 @@ name = "asqueel-migrate"
 path = "src/main.rs"
 
 [dependencies]
+chrono = {version = "0.4", default-features = false, features = ["std"]}
 duckdb = { version = "=1.20001.0", features = ["bundled"] }
 fancy-regex = "0.22"
 indexmap = "2"

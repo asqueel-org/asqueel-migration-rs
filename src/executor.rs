@@ -67,6 +67,7 @@ impl SqlMigrator<'_, '_> {
                 relation_command_list.extend(relation_commands);
             }
         }
+        command_list.extend(self.calendar_commands()?);
         command_list.extend(relation_command_list);
         command_list.extend(list(removals.get("table_commands")));
         // A dropped table can own a trigger referencing a removed function.

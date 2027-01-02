@@ -236,8 +236,9 @@ dependencies = [
 
 [[package]]
 name = "asqueel-migration"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
+ "chrono",
  "duckdb",
  "fancy-regex 0.22.0",
  "indexmap",
@@ -256,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "asqueel-migration-engine-node"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "asqueel-migration",
  "napi",
@@ -267,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "asqueel-migration-engine-python"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "asqueel-migration",
  "pyo3",

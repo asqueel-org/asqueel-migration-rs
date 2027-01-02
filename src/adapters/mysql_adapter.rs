@@ -178,6 +178,13 @@ impl Database for MysqlDatabase {
         )
     }
 
+    fn read_plan_rows(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
+        // DDL and seed inserts run on a separate connection. A long-lived
+        // REPEATABLE READ snapshot would miss the committed repair.
+        let mut reader = self.adapter.connect(false, true)?;
+        mysql_fetchall(&mut reader, sql, &[])
+    }
+
     fn commit(&mut self) -> Result<()> {
         if let Some(connection) = self.connection.as_mut() {
             connection.query_drop("COMMIT").map_err(mysql_error)?;

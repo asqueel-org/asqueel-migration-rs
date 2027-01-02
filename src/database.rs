@@ -360,6 +360,11 @@ pub trait Database {
     /// Python `execute(sql)` followed by `fetchall()` on the cursor.
     fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Vec<Value>>>;
 
+    /// Read data for a migration plan, including verification after DDL.
+    fn read_plan_rows(&mut self, sql: &str) -> Result<Vec<Vec<Value>>> {
+        self.execute(sql, &[])
+    }
+
     /// Python `commit()` of the concrete databases.
     fn commit(&mut self) -> Result<()>;
 

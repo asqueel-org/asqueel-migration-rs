@@ -1,0 +1,237 @@
+{
+  "root": {
+    "entity": "db",
+    "entity_name": "shop",
+    "schemas": {
+      "main": {
+        "entity": "schema",
+        "entity_name": "main",
+        "tables": {
+          "invoice": {
+            "entity": "table",
+            "entity_name": "invoice",
+            "attributes": {
+              "pkeys": "id"
+            },
+            "columns": {
+              "id": {
+                "entity": "column",
+                "entity_name": "id",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": "_auto_"
+                },
+                "schema_name": "main",
+                "table_name": "invoice",
+                "column_name": "id"
+              },
+              "issued": {
+                "entity": "column",
+                "entity_name": "issued",
+                "attributes": {
+                  "dtype": "D"
+                },
+                "schema_name": "main",
+                "table_name": "invoice",
+                "column_name": "issued"
+              },
+              "due": {
+                "entity": "column",
+                "entity_name": "due",
+                "attributes": {
+                  "dtype": "D"
+                },
+                "schema_name": "main",
+                "table_name": "invoice",
+                "column_name": "due"
+              },
+              "amount": {
+                "entity": "column",
+                "entity_name": "amount",
+                "attributes": {
+                  "dtype": "I"
+                },
+                "schema_name": "main",
+                "table_name": "invoice",
+                "column_name": "amount"
+              }
+            },
+            "relations": {},
+            "constraints": {
+              "days_issued_invoices": {
+                "entity": "constraint",
+                "entity_name": "days_issued_invoices",
+                "attributes": {
+                  "constraint_name": "days_issued_invoices",
+                  "constraint_type": "CHECK",
+                  "check_clause": "\"issued\" BETWEEN '2020-01-01' AND '2020-12-31'"
+                },
+                "schema_name": "main",
+                "table_name": "invoice"
+              },
+              "days_sales_invoice_due": {
+                "entity": "constraint",
+                "entity_name": "days_sales_invoice_due",
+                "attributes": {
+                  "constraint_name": "days_sales_invoice_due",
+                  "constraint_type": "CHECK",
+                  "check_clause": "\"due\" BETWEEN '2020-01-01' AND '2020-12-31'"
+                },
+                "schema_name": "main",
+                "table_name": "invoice"
+              }
+            },
+            "indexes": {
+              "idx_12119f50": {
+                "entity": "index",
+                "entity_name": "idx_12119f50",
+                "attributes": {
+                  "columns": {
+                    "issued": null
+                  },
+                  "index_name": "idx_12119f50"
+                },
+                "schema_name": "main",
+                "table_name": "invoice"
+              },
+              "idx_60502833": {
+                "entity": "index",
+                "entity_name": "idx_60502833",
+                "attributes": {
+                  "columns": {
+                    "due": null
+                  },
+                  "index_name": "idx_60502833"
+                },
+                "schema_name": "main",
+                "table_name": "invoice"
+              }
+            },
+            "schema_name": "main",
+            "table_name": "invoice"
+          },
+          "_asql_days": {
+            "entity": "table",
+            "entity_name": "_asql_days",
+            "attributes": {
+              "pkeys": "date"
+            },
+            "columns": {
+              "date": {
+                "entity": "column",
+                "entity_name": "date",
+                "attributes": {
+                  "dtype": "D",
+                  "notnull": "_auto_"
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "date"
+              },
+              "year": {
+                "entity": "column",
+                "entity_name": "year",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "year"
+              },
+              "quarter": {
+                "entity": "column",
+                "entity_name": "quarter",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "quarter"
+              },
+              "month": {
+                "entity": "column",
+                "entity_name": "month",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "month"
+              },
+              "day": {
+                "entity": "column",
+                "entity_name": "day",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "day"
+              },
+              "iso_year": {
+                "entity": "column",
+                "entity_name": "iso_year",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "iso_year"
+              },
+              "week": {
+                "entity": "column",
+                "entity_name": "week",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "week"
+              },
+              "weekday": {
+                "entity": "column",
+                "entity_name": "weekday",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "weekday"
+              },
+              "day_of_year": {
+                "entity": "column",
+                "entity_name": "day_of_year",
+                "attributes": {
+                  "dtype": "I",
+                  "notnull": true
+                },
+                "schema_name": "main",
+                "table_name": "_asql_days",
+                "column_name": "day_of_year"
+              }
+            },
+            "relations": {},
+            "constraints": {},
+            "indexes": {},
+            "schema_name": "main",
+            "table_name": "_asql_days"
+          }
+        },
+        "schema_name": "main"
+      }
+    },
+    "extensions": {},
+    "event_triggers": {},
+    "days": {
+      "start_year": 2020,
+      "end_year": 2020
+    }
+  }
+}

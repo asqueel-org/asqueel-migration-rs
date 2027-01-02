@@ -105,3 +105,54 @@ fn hashed_name_matches_python() {
     let name = hashed_name("main", "invoice", &["customer_id".to_string()], "fk");
     assert_eq!(name, "fk_26309938");
 }
+
+#[test]
+fn calendar_repair_is_planned_and_idempotent() {
+    let dir = std::env::temp_dir().join(format!("asqueel-calendar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("days.db");
+    let _ = std::fs::remove_file(&path);
+    let mut db = database_for(
+        "sqlite",
+        connection(&path),
+        Some(vec!["main".into()]),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let s: Value = serde_json::from_str(include_str!("fixtures/days.json")).unwrap();
+    for repair in [false, true] {
+        let plan = plan_migration(&mut *db, &s, false, false, false, true).unwrap();
+        let sql = plan["sql"].as_str().unwrap();
+        assert!(sql.contains("2020-02-29"));
+        assert_eq!(sql.contains("2020-03-01"), !repair);
+        let result = apply_migration(
+            &mut *db,
+            &s,
+            plan["plan_id"].as_str().unwrap(),
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["verified"], json!(true));
+        db.close_connection();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM _asql_days", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            366
+        );
+        if !repair {
+            assert_eq!(
+                conn.execute("DELETE FROM _asql_days WHERE date='2020-02-29'", [])
+                    .unwrap(),
+                1
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

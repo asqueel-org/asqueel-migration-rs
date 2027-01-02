@@ -337,6 +337,7 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             .cloned()
             .collect();
         self.extract_sql(Some(&schemas))?;
+        self.calendar_checks()?;
         crate::key_types::check(&mut self.orm_structure, &mut self.sql_structure)
     }
 
@@ -474,7 +475,13 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
                 .as_object()
                 .map(|map| {
                     map.iter()
-                        .filter(|(_, constraint)| {
+                        .filter(|(name, constraint)| {
+                            if self.orm_structure["root"].get("days").is_some()
+                                && name.starts_with("days_")
+                                && constraint["attributes"]["constraint_type"] == "CHECK"
+                            {
+                                return false;
+                            }
                             !(caps.contains(&"unique_constraints")
                                 && get_str(&constraint["attributes"], "constraint_type")
                                     == Some("UNIQUE"))
