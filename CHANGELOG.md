@@ -6,6 +6,14 @@ All notable changes to asqueel-migration (Rust) are recorded here. The format fo
 
 ## [Unreleased]
 
+## [0.5.4] — 2027-01-02
+
+### Fixed
+
+- Infer the PostgreSQL vector extension for writable tables with VEC
+  columns, including ADD COLUMN and unbounded vectors. Preserve explicit
+  extension declarations and activate the extension before table DDL.
+
 ## [0.5.3] — 2027-01-02
 
 ### Added

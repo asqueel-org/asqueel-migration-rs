@@ -1,6 +1,6 @@
 [package]
 name = "asqueel-migration"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust engine of the Asqueel migrator, a translation of asqueel-migration 0.6.1"

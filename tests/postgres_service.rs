@@ -383,3 +383,50 @@ fn citext_relation_keys_are_rejected_before_ddl() {
         .unwrap_err();
     assert!(err.to_string().contains("app.items.b: citext"), "{err}");
 }
+
+#[test]
+fn vector_extension_precedes_create_and_add() {
+    for add in [false, true] {
+        let Some(pg) = Pg::new(if add { "vec_add" } else { "vec_create" }) else {
+            return;
+        };
+        let mut db = pg.database();
+        let name = if add { "items" } else { "docs" };
+        let mut columns = if add {
+            vec![
+                json!({"name":"a","dtype":"T"}),
+                json!({"name":"b","dtype":"T"}),
+            ]
+        } else {
+            vec![]
+        };
+        columns.push(json!({"name":"bounded","dtype":"VEC","size":"3"}));
+        columns.push(json!({"name":"unbounded","dtype":"VEC"}));
+        let mut tables = vec![json!({"name":name,"columns":columns})];
+        if !add {
+            tables.push(json!({"name":"items","columns":[{"name":"a","dtype":"T"},{"name":"b","dtype":"T"}]}));
+        }
+        let target = JsonStructureProducer::new(
+            json!({"db":"example","schemas":[{"name":"app","tables":tables}]}),
+        )
+        .unwrap()
+        .get_json_struct()
+        .unwrap();
+        let plan = db
+            .migration_plan(&target, false, false, false, false, true)
+            .unwrap();
+        let sql = plan["sql"].as_str().unwrap();
+        assert_eq!(sql.matches("CREATE EXTENSION").count(), 1, "{sql}");
+        assert!(
+            sql.find("CREATE EXTENSION").unwrap()
+                < sql
+                    .find(if add { "ALTER TABLE" } else { "CREATE TABLE" })
+                    .unwrap()
+        );
+        let result = db
+            .migrate(&target, Some(&plan), false, false, false, true)
+            .unwrap();
+        assert_eq!(result["remaining"]["empty"], json!(true), "{result}");
+        assert_eq!(pg.first_text(&format!("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid='app.{name}'::regclass AND attname='bounded'")).as_deref(),Some("vector(3)"));
+    }
+}

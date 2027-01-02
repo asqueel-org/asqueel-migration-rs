@@ -404,6 +404,10 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
             let writer = self.db.adapter_ref().writer();
             (writer.text_size_stored(), writer.default_numeric_size())
         };
+        let writable = !self
+            .read_only_schemas
+            .iter()
+            .any(|name| table["schema_name"] == *name);
         if let Some(columns) = table.get_mut("columns").and_then(Value::as_object_mut) {
             for column in columns.values_mut() {
                 let attributes = column["attributes"]
@@ -418,6 +422,16 @@ impl<'d, 'a> SqlMigrator<'d, 'a> {
                         "VEC is supported only by PostgreSQL: {tablepath}.{}",
                         python_str(&column["entity_name"])
                     )));
+                }
+                if dtype.as_deref() == Some("VEC") && writable && caps.contains(&"extensions") {
+                    let extensions = &mut self.orm_structure["root"]["extensions"];
+                    if extensions.is_null() {
+                        *extensions = json!({});
+                    }
+                    if let Some(map) = extensions.as_object_mut() {
+                        map.entry("vector")
+                            .or_insert_with(|| crate::structures::new_extension_item("vector"));
+                    }
                 }
                 if !text_size_stored
                     && matches!(dtype.as_deref(), Some("A" | "C" | "P" | "T" | "X" | "Z"))
