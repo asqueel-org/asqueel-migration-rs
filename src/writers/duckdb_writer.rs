@@ -577,8 +577,16 @@ impl BaseWriter for DuckdbWriter {
         constraint_name: &str,
         constraint_type: &str,
         columns: Option<&[String]>,
-        _check_clause: Option<&str>,
+        check_clause: Option<&str>,
     ) -> Result<String> {
+        if constraint_type == "CHECK" && constraint_name.starts_with("days_") {
+            if let Some(clause) = check_clause {
+                return Ok(format!(
+                    "CONSTRAINT {} CHECK ({clause})",
+                    self.quote_identifier(constraint_name)
+                ));
+            }
+        }
         if constraint_type != "UNIQUE" {
             return Err(Error::SqlMigrationError(format!(
                 "{constraint_type} constraints are not supported by the DuckDB migration"
